@@ -193,11 +193,13 @@ The test does not add role assignments or network access rules.
 The case creates a separate workspace, Guacamole service and minimal Windows upload VM.
 It ignores configured workspace and service IDs and preserves any reused Nexus and certificate services.
 The upload VM sends one synthetic blob to the export draft through the workspace private endpoint.
+The Airlock processor creates the draft container after the request. Until then the probe tries the upload again after `ContainerNotFound` or `AuthorizationPermissionMismatch`, for up to 5 minutes.
 The SAS is a protected Run Command parameter. The probe does not print it.
 Before the submit, the case starts a second probe on the upload VM with a start time.
 The case submits the request about 15 seconds before that time. The submit must end at least 2 seconds before it.
-For up to 2 minutes the probe writes changed content through the old draft SAS. It counts the attempts, the writes that get an HTTP answer and the writes that Azure accepts.
-The case fails if the storage answers no write, or if the probe starts more than 30 seconds after the planned time.
+For up to 2 minutes the probe writes changed content through the old draft SAS. It counts the attempts, the writes that get an HTTP answer, the writes that get HTTP 201, 403, 404 or 409 and the writes that Azure accepts.
+The case fails if the probe starts more than 30 seconds after the planned time, if the storage answers no write, or if no write gets HTTP 201, 403, 404 or 409.
+A server error or HTTP 429 does not show what the storage does with the old SAS.
 It then tries an overwrite, a new blob and a delete through the same SAS. Each attempt must get HTTP 403, 404 or 409.
 The probe tries the three requests again for up to 10 minutes after any other answer.
 The Airlock processor copies the draft some seconds after the submit. So the writes of the probe come after that copy, and the case does not test writes during the copy.

@@ -5,6 +5,8 @@ import base64
 from copy import deepcopy
 import hashlib
 import json
+from pathlib import Path
+import shutil
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -253,6 +255,7 @@ class ProbeCommandTests(unittest.IsolatedAsyncioTestCase):
 TAMPER = {
     "phase": "tamper",
     "accepted_writes": 2,
+    "definitive_writes": 150,
     "answered_writes": 190,
     "attempted_writes": 200,
     "start_delay_seconds": 0,
@@ -322,9 +325,11 @@ class TamperProbeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(check()["final"]["overwrite"], 404)
         self.assertEqual(check()["answered_writes"], 190)
-        missing = {key: value for key, value in TAMPER.items() if key != "answered_writes"}
-        with self.assertRaises(AssertionError):
-            probe.probe_result(result(**missing), phase="tamper", probe_id=PROBE_ID, expected_hash=HASH)
+        self.assertEqual(check()["definitive_writes"], 150)
+        for key in ("answered_writes", "definitive_writes"):
+            missing = {name: value for name, value in TAMPER.items() if name != key}
+            with self.subTest(missing=key), self.assertRaises(AssertionError):
+                probe.probe_result(resource=result(**missing), phase="tamper", probe_id=PROBE_ID, expected_hash=HASH)
         for overrides in (
             {"accepted_writes": -1},
             {"accepted_writes": "2"},
@@ -334,6 +339,10 @@ class TamperProbeTests(unittest.IsolatedAsyncioTestCase):
             {"accepted_writes": 3, "attempted_writes": 2},
             {"accepted_writes": 3, "answered_writes": 2},
             {"answered_writes": 201},
+            {"definitive_writes": -1},
+            {"definitive_writes": "150"},
+            {"definitive_writes": 191},
+            {"accepted_writes": 151, "definitive_writes": 150, "answered_writes": 190},
             {"start_delay_seconds": "0"},
             {"final": {"overwrite": 404, "add": 404}},
             {"final": {"overwrite": "404", "add": 404, "delete": 404}},
@@ -341,3 +350,140 @@ class TamperProbeTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(overrides=overrides), self.assertRaises(AssertionError):
                 check(**overrides)
+
+
+@unittest.skipUnless(shutil.which("pwsh"), "PowerShell is required to run the probe script")
+class ProbeScriptTests(unittest.TestCase):
+    """Run the real probe script against a local storage double."""
+
+    BLOB = "/draft/export-probe.txt"
+    # The doubles replace the private DNS check and make each wait short. They come before the main block.
+    MAIN = "\ntry {\n    if ($BlobName.EndsWith('.')"
+    DOUBLES = (
+        "\nfunction Assert-DraftUrl { return [Uri]$env:PROBE_TEST_URL }"
+        "\nfunction Start-Sleep { [System.Threading.Thread]::Sleep(10) }\n"
+    )
+
+    def setUp(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from urllib.parse import urlsplit
+
+        self.requests = []
+        test = self
+
+        class Storage(BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                path = urlsplit(self.path).path
+                status, code = test.respond(self.command, path)
+                test.requests.append((self.command, path, status))
+                self.send_response(status)
+                if code:
+                    self.send_header("x-ms-error-code", code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_PUT = do_DELETE = answer
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Storage)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def run_script(self, phase, *extra):
+        import os
+        import subprocess
+        import tempfile
+
+        source = probe.SCRIPT.read_text()
+        for old, new in (
+            (self.MAIN, self.DOUBLES + self.MAIN),
+            ("$TamperSeconds = 120\n", "$TamperSeconds = 2\n"),
+            ("[DateTime]::UtcNow.AddMinutes(5)", "[DateTime]::UtcNow.AddSeconds(2)"),
+        ):
+            self.assertEqual(source.count(old), 1, old)
+            source = source.replace(old, new)
+        environment = {name: value for name, value in os.environ.items() if "proxy" not in name.lower()}
+        environment["PROBE_TEST_URL"] = f"http://127.0.0.1:{self.server.server_address[1]}/draft?sig=test"
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / "airlock_probe.ps1"
+            script.write_text(source)
+            completed = subprocess.run(
+                ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Phase", phase]
+                + ["-ProbeId", PROBE_ID, "-BlobName", "export-probe.txt", "-ExpectedSha256", HASH]
+                + ["-ContentBase64", base64.b64encode(CONTENT.encode()).decode(), "-ContainerUrl", "unused", *extra],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        lines = completed.stdout.strip().splitlines()
+        return completed.returncode, lines[-1] if lines else completed.stderr
+
+    def test_the_upload_waits_for_the_draft_container_until_its_deadline(self):
+        missing = (404, "ContainerNotFound")
+        # The role condition of the signer reads the container metadata. Before the container exists it can refuse.
+        not_ready = (403, "AuthorizationPermissionMismatch")
+        for name, answers, passes, retried in (
+            ("container appears", [not_ready, missing, not_ready, (201, None)], True, True),
+            ("access stays refused", [not_ready], False, True),
+            ("other refusal", [(403, "AuthorizationFailure")], False, False),
+            ("refusal without a code", [(403, None)], False, False),
+        ):
+            with self.subTest(name=name):
+                self.requests.clear()
+                self.respond = lambda method, path, answers=answers: answers[min(len(self.requests), len(answers) - 1)]
+                code, line = self.run_script("upload")
+                if passes:
+                    self.assertEqual(code, 0, line)
+                    self.assertEqual(
+                        json.loads(line.removeprefix(probe.MARKER)),
+                        {"phase": "upload", "probe": PROBE_ID, "sha256": HASH},
+                    )
+                    self.assertEqual([status for *_, status in self.requests], [403, 404, 403, 201])
+                else:
+                    self.assertEqual((code, line), (1, f"{probe.FAILED}upload"))
+                    self.assertEqual(len(self.requests) > 1, retried)
+                self.assertTrue(all(request[:2] == ("PUT", self.BLOB) for request in self.requests))
+
+    def test_the_tamper_probe_counts_accepts_and_refusals_apart_from_other_answers(self):
+        from datetime import datetime, timedelta, timezone
+        from itertools import cycle
+
+        codes = cycle((500, 429, 201, 403, 503, 404, 409))
+        final = []
+
+        def respond(method, path):
+            # The add of the final round ends the window. From then on the storage refuses each request.
+            if path.endswith("/added-export-probe.txt") or final:
+                final.append(path)
+                return 404, "ContainerNotFound"
+            return next(codes), None
+
+        self.respond = respond
+        start = (datetime.now(timezone.utc) + timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        code, line = self.run_script("tamper", "-StartAt", start)
+        self.assertEqual(code, 0, line)
+        evidence = json.loads(line.removeprefix(probe.MARKER))
+        # The first overwrite of the final round comes before its add.
+        window = [status for *_, status in self.requests[: -len(final) - 1]]
+        self.assertGreater(len(window), 6)
+        self.assertEqual(evidence["attempted_writes"], len(window))
+        self.assertEqual(evidence["answered_writes"], len(window))
+        self.assertEqual(evidence["definitive_writes"], sum(status in (201, 403, 404, 409) for status in window))
+        self.assertEqual(evidence["accepted_writes"], window.count(201))
+        self.assertLess(evidence["definitive_writes"], evidence["answered_writes"])
+        # The first overwrite of the final round can get any code. The probe tries again after a code that is not
+        # a refusal.
+        self.assertIn(evidence["final"]["overwrite"], (403, 404, 409))
+        self.assertEqual((evidence["final"]["add"], evidence["final"]["delete"]), (404, 404))
+        self.assertEqual(
+            probe.tamper_evidence(evidence, PROBE_ID, HASH)["definitive_writes"], evidence["definitive_writes"]
+        )

@@ -44,6 +44,7 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.tamper_final = {"overwrite": 404, "add": 404, "delete": 404}
         self.tamper_attempts = 200
         self.tamper_answered = 200
+        self.tamper_definitive = 200
         self.tamper_delay = 0
         # The real lead gives the Run Command time to start. A test needs no wait.
         self.enterContext(patch.object(export, "TAMPER_LEAD_SECONDS", 2))
@@ -220,6 +221,7 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(kwargs["start_at"].microsecond, 0)
                 return {
                     "accepted_writes": 0,
+                    "definitive_writes": self.tamper_definitive,
                     "answered_writes": self.tamper_answered,
                     "attempted_writes": self.tamper_attempts,
                     "start_delay_seconds": self.tamper_delay,
@@ -294,6 +296,8 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
         for attempts, delay, message in (
             (0, 0, "answered no write"),
             (200, 60, "started 60 s late. The limit is 30 s"),
+            # A start after the end of the 2-minute window leaves no writes. The message must name the late start.
+            (0, 120, "started 120 s late. The limit is 30 s"),
         ):
             with self.subTest(attempts=attempts, delay=delay):
                 self.events.clear()
@@ -306,6 +310,15 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
         # Each write timed out or found no connection, so no write shows what the storage does with the old SAS.
         self.tamper_answered = 0
         with self.assertRaisesRegex(AssertionError, "The storage answered no write through the old draft SAS"):
+            await export.test_airlock_export_review_vm_flow(True)
+        self.assertNotIn("review", self.events)
+
+    async def test_tamper_writes_without_an_accept_or_a_refusal_fail_before_review(self):
+        # Each write got a server error or HTTP 429. Such an answer does not show what the storage does with the old SAS.
+        self.tamper_definitive = 0
+        with self.assertRaisesRegex(
+            AssertionError, "The storage accepted or refused no write through the old draft SAS. It answered 200 writes"
+        ):
             await export.test_airlock_export_review_vm_flow(True)
         self.assertNotIn("review", self.events)
 

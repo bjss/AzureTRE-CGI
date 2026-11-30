@@ -339,19 +339,26 @@ async def test_airlock_export_review_vm_flow(verify):
                         await tamper
             assert submitted["airlockRequest"]["status"] == airlock_strings.SUBMITTED_STATUS
             LOGGER.info(
-                "Old draft SAS after submission: %d of %d writes answered, %d accepted, start delay %d s, "
-                "final attempts %s",
+                "Old draft SAS after submission: %d of %d writes answered, %d accepted or refused, %d accepted, "
+                "start delay %d s, final attempts %s",
                 evidence["answered_writes"],
                 evidence["attempted_writes"],
+                evidence["definitive_writes"],
                 evidence["accepted_writes"],
                 evidence["start_delay_seconds"],
                 evidence["final"],
             )
-            # A write without an HTTP answer does not show what the storage does with the old SAS.
-            assert evidence["answered_writes"] > 0, "The storage answered no write through the old draft SAS"
+            # A late start can leave no writes in the window. Check it first, so that the message names the cause.
             assert evidence["start_delay_seconds"] <= TAMPER_MAX_START_DELAY_SECONDS, (
                 f"The tamper probe started {evidence['start_delay_seconds']} s late. "
                 f"The limit is {TAMPER_MAX_START_DELAY_SECONDS} s."
+            )
+            # A write without an HTTP answer does not show what the storage does with the old SAS.
+            assert evidence["answered_writes"] > 0, "The storage answered no write through the old draft SAS"
+            # A server error or a throttled write is an answer, but it does not show the access of the old SAS.
+            assert evidence["definitive_writes"] > 0, (
+                "The storage accepted or refused no write through the old draft SAS. "
+                f"It answered {evidence['answered_writes']} writes with other codes."
             )
             assert not any(200 <= code < 300 for code in evidence["final"].values()), (
                 f"The old draft SAS still changes data after the submit: {evidence['final']}"

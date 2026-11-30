@@ -112,9 +112,16 @@ try {
                 if ([int]$response.StatusCode -ne 201) { throw 'Unexpected upload status' }
             } catch [System.Net.WebException] {
                 $response = $_.Exception.Response
-                # Retry only the draft-container creation race. Do not retry access failures.
-                $retry = $null -ne $response -and [int]$response.StatusCode -eq 404 -and
-                    $response.Headers['x-ms-error-code'] -ceq 'ContainerNotFound'
+                # Retry only the draft-container creation race. The Airlock processor creates the draft container
+                # after the API creates the request. Until then the storage can answer 404 ContainerNotFound, or
+                # 403 AuthorizationPermissionMismatch because the role condition of the signer reads the metadata
+                # of the container. The same 403 also comes from a real access failure, so it fails at the deadline.
+                $retry = $null -ne $response -and (
+                    ([int]$response.StatusCode -eq 404 -and
+                        $response.Headers['x-ms-error-code'] -ceq 'ContainerNotFound') -or
+                    ([int]$response.StatusCode -eq 403 -and
+                        $response.Headers['x-ms-error-code'] -ceq 'AuthorizationPermissionMismatch')
+                )
                 if (-not $retry -or [DateTime]::UtcNow -ge $deadline) { throw 'Blob upload failed' }
             } finally {
                 if ($null -ne $stream) { $stream.Dispose(); $stream = $null }
@@ -132,6 +139,7 @@ try {
         $changed = [Text.Encoding]::UTF8.GetBytes("Changed after submission $ProbeId`n")
         $blobUrl = Get-BlobUrl $uri $BlobName
         $accepted = 0
+        $definitive = 0
         $answered = 0
         $attempted = 0
         # The Run Command can start late. The test needs to know when the writes started.
@@ -139,8 +147,11 @@ try {
         while (([DateTime]::UtcNow - $start).TotalSeconds -lt $TamperSeconds) {
             $attempted++
             $code = Send-Blob $blobUrl 'PUT' $changed
-            # Send-Blob returns 0 if no HTTP answer came back. Only an answer shows what the storage did.
+            # Send-Blob returns 0 if no HTTP answer came back. The count of answers is for diagnostics only.
             if ($code -ne 0) { $answered++ }
+            # Only an accepted write or a refusal shows what the storage does with the old SAS. A server error
+            # or a throttled write (429) does not.
+            if ($code -in 201, 403, 404, 409) { $definitive++ }
             if ($code -eq 201) { $accepted++ }
             Start-Sleep -Milliseconds 500
         }
@@ -158,6 +169,7 @@ try {
             if ($open) { Start-Sleep -Seconds 15 }
         } while ($open -and [DateTime]::UtcNow -lt $deadline)
         $result.accepted_writes = $accepted
+        $result.definitive_writes = $definitive
         $result.answered_writes = $answered
         $result.attempted_writes = $attempted
         $result.start_delay_seconds = $startDelay
