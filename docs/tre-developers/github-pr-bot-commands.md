@@ -108,6 +108,7 @@ Nexus and certificate recovery share the first deadline. Test watchdogs include 
 To permit the certificate case at weekends, set `runCertificateTestsOnWeekends=true` in the branch workflow.
 
 The reusable workflow collects the selected cases and gives Nexus a separate five-hour job.
+The export review case also gets a separate five-hour job with one process, because it can create Nexus.
 The other cases run in their own job. These jobs run sequentially against the same environment, including when a group fails.
 Empty groups are omitted. Invalid or empty selections fail planning. Each job verifies the planned checkout and exact cases before execution.
 

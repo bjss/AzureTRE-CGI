@@ -182,6 +182,7 @@ The current DBFS storage name contains only the last four characters of the serv
 Select `tre-service-guacamole-export-reviewvm` to run `test_airlock_export_review.py::test_airlock_export_review_vm_flow`.
 This case is opt-in. It is not part of `airlock` or `airlock_validation`, so existing Airlock jobs do not acquire another VM lifecycle.
 Use the separate bundle job with one process and run other mutating suites sequentially.
+A selection with the `export_review_validation` marker runs the case alone in its own CI job with one process, because the case can create Nexus.
 
 The case requires AzureCloud and a configured manual test workspace application.
 The test identity must have both `WorkspaceOwner` and `AirlockManager` on that application.
