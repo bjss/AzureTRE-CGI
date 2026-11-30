@@ -13,6 +13,16 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 E2E_ROOT = ROOT / "e2e_tests"
 _GROUP = pytest.StashKey[dict]()
+# A case with one of these markers runs alone in its own job with one process. The Nexus lifecycle creates and
+# deletes Nexus. The export review case can create Nexus, so it must not run beside a case that creates or uses it.
+ISOLATED_GROUPS = {"nexus": "nexus", "export_review_validation": "export_review"}
+GROUPS = ("other", *ISOLATED_GROUPS.values())
+
+
+def group_name(item):
+    return next(
+        (group for marker, group in ISOLATED_GROUPS.items() if item.get_closest_marker(marker) is not None), "other"
+    )
 
 
 def checkout_sha():
@@ -22,7 +32,7 @@ def checkout_sha():
 def validate_group(group):
     if not isinstance(group, dict) or set(group) != {"name", "checkout_sha", "tests"}:
         raise ValueError("Invalid E2E group request fields")
-    if group["name"] not in ("other", "nexus"):
+    if group["name"] not in GROUPS:
         raise ValueError("Unknown E2E group")
     if group["checkout_sha"] != checkout_sha():
         raise ValueError("E2E group was selected from a different checkout")
@@ -34,8 +44,8 @@ def validate_group(group):
         for nodeid in tests
     ):
         raise ValueError("Invalid E2E test case")
-    if group["name"] == "nexus" and len(tests) != 1:
-        raise ValueError("Each Nexus job must contain exactly one case")
+    if group["name"] in ISOLATED_GROUPS.values() and len(tests) != 1:
+        raise ValueError(f"Each {group['name']} job must contain exactly one case")
     if len(tests) != len(set(tests)):
         raise ValueError("Duplicate E2E test cases")
     return group
@@ -44,13 +54,12 @@ def validate_group(group):
 def plan(selector):
     if not selector.strip():
         raise ValueError("An E2E marker selection is required")
-    groups = {"other": [], "nexus": []}
+    groups = {name: [] for name in GROUPS}
 
     class CollectGroups:
         def pytest_collection_finish(self, session):
             for item in session.items:
-                name = "nexus" if item.get_closest_marker("nexus") is not None else "other"
-                groups[name].append(item.nodeid)
+                groups[group_name(item)].append(item.nodeid)
 
     code = pytest.main(["--collect-only", "-q", "-o", "addopts=", "-m", selector], plugins=[CollectGroups()])
     if code != 0:
@@ -79,14 +88,16 @@ def pytest_collection_modifyitems(config, items):
     group = config.stash[_GROUP]
     if {item.nodeid for item in items} != set(group["tests"]):
         raise pytest.UsageError("Collected E2E cases differ from the planned group")
-    if any((item.get_closest_marker("nexus") is not None) != (group["name"] == "nexus") for item in items):
-        raise pytest.UsageError("Nexus must run separately from the other E2E cases")
+    if any(group_name(item) != group["name"] for item in items):
+        raise pytest.UsageError(
+            "Nexus must run separately from the other E2E cases. Each isolated case runs in its own group"
+        )
 
 
 def run(filename):
     group = validate_group(json.loads(filename.read_text()))
     os.environ["E2E_CI_GROUP_FILE"] = str(filename)
-    processes = 1 if group["name"] == "nexus" else int(os.environ.get("E2E_TESTS_NUMBER_PROCESSES") or "1")
+    processes = 1 if group["name"] != "other" else int(os.environ.get("E2E_TESTS_NUMBER_PROCESSES") or "1")
     if processes < 0:
         raise ValueError("E2E process count must not be negative")
     args = ["-p", "e2e_tests.ci_groups", "-o", "addopts=", "--verify", os.environ.get("IS_API_SECURED", "true")]

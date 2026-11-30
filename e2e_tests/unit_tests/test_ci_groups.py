@@ -12,6 +12,7 @@ from e2e_tests import ci_groups
 
 
 SOURCE = """
+import os
 from pathlib import Path
 import pytest
 
@@ -23,6 +24,10 @@ def test_other():
 @pytest.mark.nexus
 def test_nexus():
     Path("nexus-ran").touch()
+
+@pytest.mark.export_review_validation
+def test_export_review():
+    Path("export_review-ran").write_text(os.environ.get("PYTEST_XDIST_WORKER", "controller"))
 """
 
 
@@ -35,7 +40,9 @@ class CIGroupsTests(unittest.TestCase):
         (self.folder / "conftest.py").write_text(
             'def pytest_addoption(parser):\n    parser.addoption("--verify", default="true")\n'
         )
-        (self.folder / "pytest.ini").write_text("[pytest]\nmarkers =\n    shared_services\n    nexus\n")
+        (self.folder / "pytest.ini").write_text(
+            "[pytest]\nmarkers =\n    shared_services\n    nexus\n    export_review_validation\n"
+        )
         self.output = self.folder / "output"
 
     def invoke(self, *args, extra=None):
@@ -93,6 +100,31 @@ class CIGroupsTests(unittest.TestCase):
         with (self.folder / "test_cases.py").open("a") as source:
             source.write("\n@pytest.mark.nexus\ndef test_more_nexus():\n    pass\n")
         result = self.invoke("--plan", extra={"E2E_SELECTOR": "nexus"})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("exactly one case", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_the_export_review_case_runs_alone_in_one_process(self):
+        # The case can create Nexus, so it must not run beside a case that creates or uses Nexus.
+        groups = self.plan("shared_services or export_review_validation")
+        self.assertEqual([g["name"] for g in groups], ["other", "nexus", "export_review"])
+        self.assertEqual(groups[2]["tests"], ["test_cases.py::test_export_review"])
+        hidden = {**groups[2], "name": "other"}
+        for processes in ("1", "2"):
+            with self.subTest(processes=processes):
+                result = self.run_group(hidden, extra={"E2E_TESTS_NUMBER_PROCESSES": processes})
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Each isolated case runs in its own group", result.stdout + result.stderr)
+                self.assertFalse((self.folder / "export_review-ran").exists())
+        result = self.run_group(groups[2], extra={"E2E_TESTS_NUMBER_PROCESSES": "2"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The case ran in the pytest controller, so no xdist worker ran beside it.
+        self.assertEqual((self.folder / "export_review-ran").read_text(), "controller")
+        self.assertTrue((self.folder / "pytest_e2e_export_review.xml").exists())
+        with (self.folder / "test_cases.py").open("a") as source:
+            source.write("\n@pytest.mark.export_review_validation\ndef test_more_export_review():\n    pass\n")
+        self.output.unlink()
+        result = self.invoke("--plan", extra={"E2E_SELECTOR": "export_review_validation"})
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("exactly one case", result.stderr)
         self.assertFalse(self.output.exists())

@@ -36,6 +36,11 @@ class MainTestSelectionTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return {group["name"]: set(group["tests"]) for group in json.loads(output.read_text().split("groups=")[-1])}
 
+    def test_the_export_review_case_gets_a_group_of_its_own(self):
+        groups = self.collect_groups("export_review_validation or mysql_validation")
+        self.assertEqual(groups["export_review"], {"test_airlock_export_review.py::test_airlock_export_review_vm_flow"})
+        self.assertEqual(groups["other"], {"test_mysql.py::test_private_mysql_query_survives_sku_change"})
+
     def test_no_consent_excludes_only_nexus_dependencies(self):
         workflow = (ROOT / ".github/workflows/deploy_tre.yml").read_text()
         expression = workflow.split("e2eTestsCustomSelector: >-", 1)[1].split("acceptNexusEula:", 1)[0]
@@ -46,6 +51,9 @@ class MainTestSelectionTests(unittest.TestCase):
         self.assertEqual(set(no_consent), {"other"})
         self.assertEqual(set(consent), {"other", "nexus"})
         self.assertEqual(len(consent["nexus"]), 1)
+        self.assertFalse(
+            any(node.startswith("test_airlock_export_review.py::") for group in consent.values() for node in group)
+        )
         self.assertEqual(consent["other"] - no_consent["other"], {review_vm})
         self.assertEqual(no_consent["other"] - consent["other"], set())
         self.assertIn("test_airlock.py::test_draft_container_is_deleted_after_submit", no_consent["other"])

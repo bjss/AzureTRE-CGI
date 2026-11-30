@@ -236,7 +236,7 @@ class WorkflowPrerequisiteTests(unittest.TestCase):
         ]["steps"]
         names = [s["name"] for s in steps]
         run = next(s for s in steps if s["name"] == "Run E2E Tests")
-        for name in ("AML_VALIDATION_DEADLINE", "DATABRICKS_VALIDATION_DEADLINE"):
+        for name in ("AML_VALIDATION_DEADLINE", "DATABRICKS_VALIDATION_DEADLINE", "EXPORT_REVIEW_VALIDATION_DEADLINE"):
             with self.subTest(name=name):
                 reserve = next(s for s in steps if f'echo "{name}=' in s.get("run", ""))
                 self.assertLess(names.index(reserve["name"]), names.index("Checkout"))

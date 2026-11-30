@@ -22,9 +22,10 @@ The table describes the selected assertions. A passing command does not prove ev
 | `/test-airlock` | Import requests, access checks, the import review VM flow and export request storage routing | No export review VM or migration proof. |
 | `/test-backups` | Base workspace deployment with backups enabled and disabled | No backup restore or retention proof. |
 
-The `workspace_services`, `linux_vm`, `airlock_validation`, `sql_validation`, `mysql_validation`, `gitea_validation`, `health_validation` and `masking_validation` markers have no dedicated slash command.
+The `workspace_services`, `linux_vm`, `airlock_validation`, `sql_validation`, `mysql_validation`, `gitea_validation`, `health_validation`, `masking_validation` and `export_review_validation` markers have no dedicated slash command.
 Use the branch workflow or the local test runner for these selections.
 The `airlock_validation` marker selects two Airlock cases. It does not select the full `airlock` suite.
+Export review-VM validation is a separate opt-in bundle case with a private upload and review-data hash check.
 See [bundle selection](end-to-end-tests.md#validate-one-bundle) for exact cases and declared coverage gaps.
 
 ### Environment and evidence
@@ -107,6 +108,7 @@ Nexus and certificate recovery share the first deadline. Test watchdogs include 
 To permit the certificate case at weekends, set `runCertificateTestsOnWeekends=true` in the branch workflow.
 
 The reusable workflow collects the selected cases and gives Nexus a separate five-hour job.
+The export review case also gets a separate five-hour job with one process, because it can create Nexus.
 The other cases run in their own job. These jobs run sequentially against the same environment, including when a group fails.
 Empty groups are omitted. Invalid or empty selections fail planning. Each job verifies the planned checkout and exact cases before execution.
 

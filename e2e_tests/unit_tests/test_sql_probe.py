@@ -74,6 +74,17 @@ class ProbeEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe.validate_vm(vm, VM_ID, "another-subscription", *args[2:])
 
+    def test_vm_messages_name_the_vm_of_the_caller(self):
+        args = (VM_ID, "sub", "tretest", "ws-abcd", "guac", "vm")
+        unrelated = {"id": VM_ID, "tags": {}, "identity": {"principalId": "principal"}}
+        # The SQL tests keep their message. Another probe gives its own label.
+        for options, label in (({}, "SQL probe VM"), ({"label": "Probe VM"}, "Probe VM")):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(ValueError, f"^{label} does not match the test-created resource$"):
+                    probe.validate_vm(unrelated, *args, **options)
+                with self.assertRaisesRegex(ValueError, f"^{label} is outside the expected workspace$"):
+                    probe.validate_vm(unrelated, VM_ID, "another-subscription", *args[2:], **options)
+
     def test_payloads_match_enriched_api_schemas(self):
         cases = (
             (sql.SQL_PAYLOAD, "azuresql", enrich_workspace_service_template),
