@@ -317,7 +317,9 @@ async def test_airlock_export_review_vm_flow(verify):
             probe = dict(
                 probe_id=probe_id, blob_name=f"export-{probe_id}.txt", content=f"Synthetic export review {probe_id}\n"
             )
-            await run_probe(arm, seed_vm, seed_location, phase="upload", container_url=container_url, **probe)
+            await run_probe(
+                arm, vm_id=seed_vm, location=seed_location, phase="upload", container_url=container_url, **probe
+            )
             expected_hash = hashlib.sha256(probe["content"].encode()).hexdigest()
             # The processor copy of the draft fixes the content some seconds after the submit. The writes through the
             # old draft SAS start about 13 seconds after the submit, so they test the old SAS after that copy.
@@ -328,8 +330,8 @@ async def test_airlock_export_review_vm_flow(verify):
             tamper = asyncio.create_task(
                 run_probe(
                     arm,
-                    seed_vm,
-                    seed_location,
+                    vm_id=seed_vm,
+                    location=seed_location,
                     phase="tamper",
                     container_url=container_url,
                     start_at=start_at,
@@ -393,7 +395,7 @@ async def test_airlock_export_review_vm_flow(verify):
                 arm, review_path, REVIEW_TEMPLATE, workspace_id, service_id, token, verify
             )
             # The review copy must hold the submitted content only, also if a write after the submit passed.
-            await run_probe(arm, review_vm, review_location, phase="read", **probe)
+            await run_probe(arm, vm_id=review_vm, location=review_location, phase="read", **probe)
             await post_request(
                 {"approval": True, "decisionExplanation": "Synthetic export data matched the expected hash"},
                 endpoint + "/review",

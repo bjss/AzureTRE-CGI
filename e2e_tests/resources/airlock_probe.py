@@ -32,9 +32,15 @@ STAGES = (
     "review-file-hash",
     "review-list",
 )
+# A resource ID holds the subscription ID. A failure report needs the rest of the ID only.
+SUBSCRIPTION = re.compile(r"/subscriptions/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", re.I)
 
 
-def validate_parameters(vm_id, location, *, phase, probe_id, blob_name, content, container_url):
+def without_subscription(text):
+    return SUBSCRIPTION.sub("/subscriptions/<redacted>", text)
+
+
+def validate_parameters(*, vm_id, location, phase, probe_id, blob_name, content, container_url):
     """Reject path and command injection before creating a Run Command resource."""
     if not isinstance(vm_id, str) or not re.fullmatch(
         r"/subscriptions/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
@@ -116,8 +122,9 @@ def tamper_evidence(evidence, probe_id, expected_hash):
     return evidence
 
 
-def probe_result(resource, *, phase, probe_id, expected_hash):
+def probe_result(*, resource, phase, probe_id, expected_hash):
     """Accept only the exact successful evidence emitted by this probe."""
+    # The resource is keyword-only. pytest shows only the positional arguments of a frame in a failure report.
     properties = resource.get("properties", {})
     view = properties.get("instanceView", {})
     state = view.get("executionState", "")
@@ -151,10 +158,11 @@ def probe_result(resource, *, phase, probe_id, expected_hash):
     return True
 
 
-async def run_probe(arm, vm_id, location, *, phase, probe_id, blob_name, content, container_url=None, start_at=None):
+async def run_probe(arm, *, vm_id, location, phase, probe_id, blob_name, content, container_url=None, start_at=None):
+    # The VM ID is keyword-only. pytest shows only the positional arguments of a frame in a failure report.
     encoded = validate_parameters(
-        vm_id,
-        location,
+        vm_id=vm_id,
+        location=location,
         phase=phase,
         probe_id=probe_id,
         blob_name=blob_name,
@@ -183,13 +191,21 @@ async def run_probe(arm, vm_id, location, *, phase, probe_id, blob_name, content
     if container_url is not None:
         properties["protectedParameters"] = [{"name": "ContainerUrl", "value": container_url}]
     command = f"{vm_id}/runCommands/airlock-probe-{uuid4().hex}"
-    # An accepted PUT can lose its response. Register cleanup before sending it.
-    async with delete_after(arm, command, COMPUTE_API):
-        async with asyncio.timeout(timeout):
-            await arm.request("PUT", command, COMPUTE_API, body={"location": location, "properties": properties})
-            while True:
-                resource = await arm.request("GET", command, COMPUTE_API, expand=True)
-                result = probe_result(resource, phase=phase, probe_id=probe_id, expected_hash=expected_hash)
-                if result:
-                    return result if phase == "tamper" else None
-                await asyncio.sleep(10)
+    try:
+        # An accepted PUT can lose its response. Register cleanup before sending it.
+        async with delete_after(arm, command, COMPUTE_API):
+            async with asyncio.timeout(timeout):
+                await arm.request("PUT", command, COMPUTE_API, body={"location": location, "properties": properties})
+                while True:
+                    resource = await arm.request("GET", command, COMPUTE_API, expand=True)
+                    result = probe_result(
+                        resource=resource, phase=phase, probe_id=probe_id, expected_hash=expected_hash
+                    )
+                    if result:
+                        return result if phase == "tamper" else None
+                    await asyncio.sleep(10)
+    except BaseException as error:
+        # A note of delete_after names the Run Command with its full resource ID.
+        if getattr(error, "__notes__", None):
+            error.__notes__ = [without_subscription(note) for note in error.__notes__]
+        raise

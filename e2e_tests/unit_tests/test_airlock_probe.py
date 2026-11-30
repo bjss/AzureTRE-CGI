@@ -41,7 +41,7 @@ def result(**overrides):
 
 class ProbeEvidenceTests(unittest.TestCase):
     def check_result(self, resource):
-        return probe.probe_result(resource, phase="read", probe_id=PROBE_ID, expected_hash=HASH)
+        return probe.probe_result(resource=resource, phase="read", probe_id=PROBE_ID, expected_hash=HASH)
 
     def test_exact_phase_probe_and_content_hash_are_required(self):
         self.assertTrue(self.check_result(result()))
@@ -119,7 +119,7 @@ class ProbeCommandTests(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(request=AsyncMock(side_effect=responses), delete=AsyncMock())
 
     async def run_probe(self, arm, **overrides):
-        await probe.run_probe(arm, VM_ID, "switzerlandnorth", **{**PARAMETERS, **overrides})
+        await probe.run_probe(arm, vm_id=VM_ID, location="switzerlandnorth", **{**PARAMETERS, **overrides})
 
     async def test_upload_keeps_sas_in_protected_parameters_and_sends_exact_utf8(self):
         arm = self.make_arm({}, result(phase="upload"))
@@ -227,7 +227,7 @@ class ProbeCommandTests(unittest.IsolatedAsyncioTestCase):
         for vm_id, location in ((VM_ID + "?other", "westeurope"), (VM_ID, "west europe")):
             arm = self.make_arm()
             with self.subTest(vm_id=vm_id, location=location), self.assertRaises(ValueError):
-                await probe.run_probe(arm, vm_id, location, **PARAMETERS)
+                await probe.run_probe(arm, vm_id=vm_id, location=location, **PARAMETERS)
             arm.request.assert_not_awaited()
 
     async def test_untrusted_or_malformed_sas_urls_fail_without_echoing_tokens(self):
@@ -271,8 +271,8 @@ class TamperProbeTests(unittest.IsolatedAsyncioTestCase):
         start = datetime(2026, 10, 24, 1, 2, 3, tzinfo=timezone.utc)
         evidence = await probe.run_probe(
             arm,
-            VM_ID,
-            "switzerlandnorth",
+            vm_id=VM_ID,
+            location="switzerlandnorth",
             **{**PARAMETERS, "phase": "tamper"},
             container_url=CONTAINER_URL,
             start_at=start,
@@ -292,8 +292,8 @@ class TamperProbeTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "start time"):
                 await probe.run_probe(
                     arm,
-                    VM_ID,
-                    "switzerlandnorth",
+                    vm_id=VM_ID,
+                    location="switzerlandnorth",
                     **{**PARAMETERS, "phase": phase},
                     container_url=CONTAINER_URL,
                     start_at=start,
@@ -320,7 +320,7 @@ class TamperProbeTests(unittest.IsolatedAsyncioTestCase):
     def test_tamper_evidence_needs_every_attempt_as_a_number(self):
         def check(**overrides):
             return probe.probe_result(
-                result(**{**TAMPER, **overrides}), phase="tamper", probe_id=PROBE_ID, expected_hash=HASH
+                resource=result(**{**TAMPER, **overrides}), phase="tamper", probe_id=PROBE_ID, expected_hash=HASH
             )
 
         self.assertEqual(check()["final"]["overwrite"], 404)
@@ -350,6 +350,91 @@ class TamperProbeTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(overrides=overrides), self.assertRaises(AssertionError):
                 check(**overrides)
+
+
+SUBSCRIPTION = "00000000-0000-4000-8000-000000000000"
+
+
+class FailureReportTests(unittest.IsolatedAsyncioTestCase):
+    async def report(self, error_type, call):
+        import _pytest._code
+
+        try:
+            await call
+        except error_type as error:
+            # pytest shows the positional arguments of a frame in the failure report of the job log and the JUnit
+            # file. The long style shows them for each frame of this module.
+            info = _pytest._code.ExceptionInfo.from_exception(error)
+            info.traceback = info.traceback.filter(lambda entry: Path(entry.path) == Path(probe.__file__))
+            return str(info.getrepr(funcargs=True, style="long"))
+        self.fail("The probe must fail")
+
+    def test_the_run_command_resource_and_the_vm_id_are_keyword_only(self):
+        import inspect
+
+        for function, name in (
+            (probe.probe_result, "resource"),
+            (probe.validate_parameters, "vm_id"),
+            (probe.run_probe, "vm_id"),
+        ):
+            with self.subTest(function=function.__name__):
+                parameters = inspect.signature(function).parameters
+                self.assertIs(parameters[name].kind, inspect.Parameter.KEYWORD_ONLY)
+                # pytest also shows *args and **kwargs, so the keyword-only parameters must not go into them.
+                self.assertFalse(
+                    any(
+                        parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                        for parameter in parameters.values()
+                    )
+                )
+
+    async def test_a_failed_probe_report_shows_no_view_of_the_run_command(self):
+        failed = result()
+        failed["properties"]["instanceView"].update(executionState="Failed", exitCode=1, output="Run Command view text")
+        arm = SimpleNamespace(request=AsyncMock(side_effect=[{}, failed]), delete=AsyncMock())
+        report = await self.report(
+            AssertionError, probe.run_probe(arm, vm_id=VM_ID, location="switzerlandnorth", **PARAMETERS)
+        )
+        self.assertIn("Airlock probe failed: state=Failed", report)
+        self.assertNotIn("Run Command view text", report)
+
+    async def test_a_rejected_parameter_report_shows_no_vm_id(self):
+        arm = SimpleNamespace(request=AsyncMock(), delete=AsyncMock())
+        report = await self.report(ValueError, probe.run_probe(arm, vm_id=VM_ID, location="west europe", **PARAMETERS))
+        self.assertIn("Expected an Azure region name", report)
+        self.assertNotIn(SUBSCRIPTION, report)
+
+    async def test_clean_up_notes_show_the_run_command_without_the_subscription_id(self):
+        async def blocked(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        async def delete(resource_id, api_version):
+            # The ARM client puts the resource ID in its message.
+            raise RuntimeError(f"ARM DELETE {resource_id} failed with HTTP 500")
+
+        failed = result()
+        failed["properties"]["instanceView"].update(executionState="Failed", exitCode=1)
+        command = (
+            "/subscriptions/<redacted>/resourceGroups/rg-tre-test-ws-1234"
+            "/providers/Microsoft.Compute/virtualMachines/windowsvm1234/runCommands/airlock-probe-"
+        )
+        for name, responses, error in (
+            ("failure", [{}, failed], AssertionError),
+            ("cancellation", blocked, asyncio.CancelledError),
+        ):
+            with self.subTest(name=name):
+                arm = SimpleNamespace(request=AsyncMock(side_effect=responses), delete=AsyncMock(side_effect=delete))
+                task = asyncio.create_task(probe.run_probe(arm, vm_id=VM_ID, location="switzerlandnorth", **PARAMETERS))
+                if error is asyncio.CancelledError:
+                    while not arm.request.await_count:
+                        await asyncio.sleep(0)
+                    task.cancel()
+                with self.assertRaises(error) as caught:
+                    await task
+                notes = "\n".join(caught.exception.__notes__)
+                self.assertIn(f"Cleanup of {command}", notes)
+                self.assertIn("ARM DELETE /subscriptions/<redacted>/resourceGroups/", notes)
+                self.assertNotIn(SUBSCRIPTION, notes)
 
 
 @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is required to run the probe script")
