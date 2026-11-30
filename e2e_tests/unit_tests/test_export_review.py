@@ -46,6 +46,9 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.tamper_answered = 200
         self.tamper_definitive = 200
         self.tamper_delay = 0
+        # A blocked tamper probe waits until the case cancels it.
+        self.tamper_blocks = False
+        self.tamper_task = None
         # The real lead gives the Run Command time to start. A test needs no wait.
         self.enterContext(patch.object(export, "TAMPER_LEAD_SECONDS", 2))
         self.enterContext(patch.object(export, "TAMPER_CLOCK_MARGIN_SECONDS", 0))
@@ -81,12 +84,14 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 self.events.append("delete-nexus")
 
+        self.seed_path = SERVICE_PATH + "/user-resources/" + SEED
+
         @asynccontextmanager
         async def seed(payload, endpoint, access_token, verify):
             self.assertEqual(endpoint, f"/api{SERVICE_PATH}/user-resources")
             self.events.append("seed")
             try:
-                yield SERVICE_PATH + "/user-resources/" + SEED
+                yield self.seed_path
             finally:
                 self.events.append("delete-seed")
 
@@ -134,8 +139,12 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.wrong_template = False
         self.wrong_version = False
         self.wrong_registered = False
+        self.registered_name = None
+        self.record_id = None
+        self.deployment_status = "deployed"
         self.fail_read = False
         self.fail_upload = False
+        self.fail_submit = False
         self.fail_deletion = False
         self.workspace_version = 2
 
@@ -153,16 +162,19 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
             if "/user-resource-templates/" in endpoint:
                 name = endpoint.rsplit("/", 1)[1]
                 version = export.load_catalog()[name]["source_version"]
-                return {"name": name, "version": "old" if self.wrong_registered else version}
+                return {
+                    "name": self.registered_name or name,
+                    "version": "old" if self.wrong_registered else version,
+                }
             resource_id = endpoint.rsplit("/", 1)[1]
             template = (
                 export.REVIEW_TEMPLATE if resource_id == REVIEW else export.strings.GUACAMOLE_WINDOWS_USER_RESOURCE
             )
             return {
                 "userResource": {
-                    "id": resource_id,
+                    "id": self.record_id or resource_id,
                     "templateName": "wrong" if self.wrong_template else template,
-                    "deploymentStatus": "deployed",
+                    "deploymentStatus": self.deployment_status,
                     "templateVersion": "old"
                     if self.wrong_version
                     else export.load_catalog()[template]["source_version"],
@@ -195,6 +207,9 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         async def post(payload, endpoint, *args):
             if endpoint.endswith("/submit"):
+                if self.fail_submit:
+                    self.events.append("submit-failed")
+                    raise RuntimeError("submit failed")
                 self.events.append("submit")
                 self.submitted_at = export.datetime.now(export.timezone.utc)
                 return {"airlockRequest": {"status": "submitted"}}
@@ -212,6 +227,15 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("container_url", kwargs)
             else:
                 self.assertNotIn("container_url", kwargs)
+            if phase == "tamper" and self.tamper_blocks:
+                self.tamper_task = asyncio.current_task()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    # The real probe deletes its Run Command after the cancel. That takes some time.
+                    await asyncio.sleep(0.05)
+                    self.events.append("tamper-cancelled")
+                    raise
             if phase == "tamper":
                 # The probe runs across the submit. Its first write attempt must come after it.
                 while "submit" not in self.events:
@@ -234,7 +258,7 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 raise TimeoutError("automatic deletion stalled")
 
         self.enterContext(patch.object(export, "post_request", post))
-        self.enterContext(
+        self.get_request = self.enterContext(
             patch.object(
                 export,
                 "get_request",
@@ -329,12 +353,28 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("review", self.events)
         self.assertNotIn("approve", self.events)
 
+    def assert_the_tamper_probe_stopped_before_cleanup(self):
+        # The case cancels the tamper probe and waits for it before its own cleanup and before it raises.
+        self.assertTrue(self.tamper_task.done())
+        self.assertLess(self.events.index("tamper-cancelled"), self.events.index("delete-seed"))
+        self.assertNotIn("review", self.events)
+
     async def test_a_submit_inside_the_clock_margin_fails_before_review(self):
+        self.tamper_blocks = True
         # The test lead is 2 seconds, so a margin of 10 seconds puts the end of the submit inside the margin.
         with patch.object(export, "TAMPER_CLOCK_MARGIN_SECONDS", 10):
             with self.assertRaisesRegex(AssertionError, "less than 10 s before the planned start"):
                 await export.test_airlock_export_review_vm_flow(True)
-        self.assertNotIn("review", self.events)
+        self.assertIn("submit", self.events)
+        self.assert_the_tamper_probe_stopped_before_cleanup()
+
+    async def test_a_failed_submit_stops_the_tamper_probe(self):
+        self.tamper_blocks = True
+        self.fail_submit = True
+        with self.assertRaisesRegex(RuntimeError, "submit failed"):
+            await export.test_airlock_export_review_vm_flow(True)
+        self.assertLess(self.events.index("submit-failed"), self.events.index("tamper-cancelled"))
+        self.assert_the_tamper_probe_stopped_before_cleanup()
 
     async def test_a_failed_delete_of_the_cancelled_tamper_probe_keeps_its_note(self):
         from e2e_tests.resources import airlock_probe
@@ -475,6 +515,45 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await export.test_airlock_export_review_vm_flow(True)
         self.probe.assert_not_awaited()
 
+    async def test_a_draft_link_to_another_account_or_container_fails_before_run_command(self):
+        for name, url in (
+            ("core account", f"https://stalairlocktretest.blob.core.windows.net/{REQUEST}-draft?sig=test"),
+            ("submitted container", f"https://stalairlockgtretest.blob.core.windows.net/{REQUEST}?sig=test"),
+            ("another request", f"https://stalairlockgtretest.blob.core.windows.net/{SEED}-draft?sig=test"),
+        ):
+            with self.subTest(name=name):
+                self.events.clear()
+                self.get_request.return_value = {"containerUrl": url}
+                with self.assertRaisesRegex(ValueError, "Unexpected export draft storage or container"):
+                    await export.test_airlock_export_review_vm_flow(True)
+                self.probe.assert_not_awaited()
+                self.assertNotIn("submit", self.events)
+
+    async def test_a_vm_record_that_is_not_the_test_vm_fails_before_run_command(self):
+        for name, field, value in (
+            ("not deployed", "deployment_status", "failed"),
+            ("another ID", "record_id", REVIEW),
+            ("another service", "seed_path", f"{WORKSPACE_PATH}/workspace-services/{REVIEW}/user-resources/{SEED}"),
+            (
+                "another workspace",
+                "seed_path",
+                f"/workspaces/{REVIEW}/workspace-services/{SERVICE}/user-resources/{SEED}",
+            ),
+        ):
+            original = getattr(self, field)
+            setattr(self, field, value)
+            with self.subTest(name=name), self.assertRaises(AssertionError):
+                await export.test_airlock_export_review_vm_flow(True)
+            self.probe.assert_not_awaited()
+            setattr(self, field, original)
+
+    async def test_a_registered_template_with_another_name_stops_before_any_resource(self):
+        self.registered_name = "tre-service-guacamole-other"
+        with self.assertRaisesRegex(ValueError, "Register the checkout version of tre-service-guacamole-windowsvm"):
+            await export.test_airlock_export_review_vm_flow(True)
+        self.assertEqual(self.events, [])
+        self.create_workspace.assert_not_awaited()
+
     async def test_missing_review_role_fails_before_service_or_vm_creation(self):
         self.identity = token(["WorkspaceOwner"])
         with self.assertRaisesRegex(ValueError, "AirlockManager"):
@@ -566,6 +645,17 @@ class ExportDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(caught.exception, original)
         self.assertIn("cleanup failed", str(original.__notes__))
         self.assertEqual(self.events[-1], "cleanup")
+
+    async def test_a_cleanup_failure_after_a_passing_body_fails_the_case(self):
+        async def fail():
+            self.events.append("owned-cleanup")
+            raise RuntimeError("cleanup failed")
+
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            async with export.export_resources(True) as resources:
+                resources.push_async_callback(fail)
+        # The Nexus prerequisites still get their cleanup after the failed one.
+        self.assertEqual(self.events, ["nexus", "owned-cleanup", "cleanup"])
 
     async def test_stalled_cleanup_keeps_time_for_later_resources(self):
         events = []

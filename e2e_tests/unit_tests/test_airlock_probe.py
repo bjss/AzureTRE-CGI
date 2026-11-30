@@ -347,6 +347,9 @@ class TamperProbeTests(unittest.IsolatedAsyncioTestCase):
             {"final": {"overwrite": 404, "add": 404}},
             {"final": {"overwrite": "404", "add": 404, "delete": 404}},
             {"sha256": "0" * 64},
+            # The evidence must come from the tamper phase of this probe.
+            {"phase": "read"},
+            {"probe": "b" * 32},
         ):
             with self.subTest(overrides=overrides), self.assertRaises(AssertionError):
                 check(**overrides)
