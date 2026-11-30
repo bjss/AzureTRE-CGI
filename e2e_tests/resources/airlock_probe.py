@@ -103,7 +103,8 @@ def _unique_object(items):
 
 def tamper_evidence(evidence, probe_id, expected_hash):
     """A tamper probe reports its write attempts, the writes that got an HTTP answer, the writes that got an accept
-    or a refusal, the writes that Azure accepted, its start delay and the final status of each attempt."""
+    or a refusal, the writes that Azure accepted, its start delay, and the HTTP status and the storage error code of
+    each final attempt."""
     final = evidence.get("final")
     counts = ("accepted_writes", "definitive_writes", "answered_writes", "attempted_writes")
     if (
@@ -116,7 +117,15 @@ def tamper_evidence(evidence, probe_id, expected_hash):
         <= evidence["attempted_writes"]
         or not isinstance(final, dict)
         or set(final) != set(TAMPER_ATTEMPTS)
-        or any(type(code) is not int for code in final.values())
+        or any(
+            not isinstance(answer, dict)
+            or set(answer) != {"status", "code"}
+            or type(answer["status"]) is not int
+            # The case logs the error code, so it must be a name only.
+            or type(answer["code"]) is not str
+            or not re.fullmatch(r"[A-Za-z0-9]{0,64}", answer["code"])
+            for answer in final.values()
+        )
     ):
         raise AssertionError("Airlock tamper probe returned invalid evidence")
     return evidence

@@ -197,11 +197,13 @@ The Airlock processor creates the draft container after the request. Until then 
 The SAS is a protected Run Command parameter. The probe does not print it.
 Before the submit, the case starts a second probe on the upload VM with a start time.
 The case submits the request about 15 seconds before that time. The submit must end at least 2 seconds before it.
-For up to 2 minutes the probe writes changed content through the old draft SAS. It counts the attempts, the writes that get an HTTP answer, the writes that get HTTP 201, 403, 404 or 409 and the writes that Azure accepts.
-The case fails if the probe starts more than 30 seconds after the planned time, if the storage answers no write, or if no write gets HTTP 201, 403, 404 or 409.
-A server error or HTTP 429 does not show what the storage does with the old SAS.
-It then tries an overwrite, a new blob and a delete through the same SAS. Each attempt must get HTTP 403, 404 or 409.
-The probe tries the three requests again for up to 10 minutes after any other answer.
+For up to 2 minutes the probe writes changed content through the old draft SAS. It counts the attempts, the writes that get an HTTP answer, the writes that get an accept or a refusal, and the writes that Azure accepts.
+An accept is HTTP 201. A refusal is HTTP 404 with the storage error code `ContainerNotFound`, or HTTP 403 with `AuthorizationPermissionMismatch`.
+The storage gives these two answers when the draft container is gone, or when the role condition of the signer cannot read the metadata of the container.
+The case fails if the probe starts more than 30 seconds after the planned time, if the storage answers no write, or if no write gets an accept or a refusal.
+Other answers do not show what the storage does with the old SAS. Examples are a server error, HTTP 429, and a conflict that can end, such as 409 `PendingCopyOperation` or 409 `ContainerBeingDeleted`.
+It then tries an overwrite, a new blob and a delete through the same SAS. Each attempt must get a refusal.
+The probe tries the three requests again for up to 10 minutes after any other answer. The case fails if an attempt has no refusal after that time.
 The Airlock processor copies the draft some seconds after the submit. So the writes of the probe come after that copy, and the case does not test writes during the copy.
 After the request reaches `in_review`, the case creates an export review VM in the same workspace.
 The review copy must hold only the submitted file with the submitted hash, also if a write after the submission passed.

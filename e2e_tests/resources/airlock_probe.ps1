@@ -14,6 +14,10 @@ $response = $null
 $stream = $null
 $sha = $null
 $TamperSeconds = 120
+# Only these answers show that the old draft SAS lost access. The storage gives them when the draft container is gone,
+# or when the role condition of the signer cannot read the metadata of the container. Other answers with HTTP 403, 404
+# or 409 have another cause or can change later, for example 409 PendingCopyOperation or 409 ContainerBeingDeleted.
+$Refusals = '403 AuthorizationPermissionMismatch', '404 ContainerNotFound'
 
 function Assert-DraftUrl {
     # The SAS is supplied as a protected Run Command parameter, never in source.
@@ -46,7 +50,7 @@ function Get-BlobUrl([Uri]$Uri, [string]$Name) {
 }
 
 function Send-Blob([string]$Url, [string]$Method, [byte[]]$Content) {
-    # Return the HTTP status. A tamper attempt that Azure refuses is an expected result.
+    # Return the HTTP status and the storage error code. A tamper attempt that Azure refuses is an expected result.
     $attempt = [System.Net.HttpWebRequest]::Create($Url)
     $attempt.Method = $Method
     $attempt.AllowAutoRedirect = $false
@@ -66,15 +70,20 @@ function Send-Blob([string]$Url, [string]$Method, [byte[]]$Content) {
             $upload = $null
         }
         $answer = $attempt.GetResponse()
-        return [int]$answer.StatusCode
+        return [ordered]@{status = [int]$answer.StatusCode; code = ''}
     } catch [System.Net.WebException] {
         $answer = $_.Exception.Response
-        if ($null -eq $answer) { return 0 }
-        return [int]$answer.StatusCode
+        # Status 0 means that no HTTP answer came back.
+        if ($null -eq $answer) { return [ordered]@{status = 0; code = ''} }
+        return [ordered]@{status = [int]$answer.StatusCode; code = [string]$answer.Headers['x-ms-error-code']}
     } finally {
         if ($null -ne $upload) { $upload.Dispose() }
         if ($null -ne $answer) { $answer.Dispose() }
     }
+}
+
+function Test-Refusal($Answer) {
+    return "$($Answer.status) $($Answer.code)" -cin $Refusals
 }
 
 try {
@@ -146,13 +155,13 @@ try {
         $startDelay = [int][Math]::Max(0, [Math]::Floor(([DateTime]::UtcNow - $start).TotalSeconds))
         while (([DateTime]::UtcNow - $start).TotalSeconds -lt $TamperSeconds) {
             $attempted++
-            $code = Send-Blob $blobUrl 'PUT' $changed
-            # Send-Blob returns 0 if no HTTP answer came back. The count of answers is for diagnostics only.
-            if ($code -ne 0) { $answered++ }
-            # Only an accepted write or a refusal shows what the storage does with the old SAS. A server error
-            # or a throttled write (429) does not.
-            if ($code -in 201, 403, 404, 409) { $definitive++ }
-            if ($code -eq 201) { $accepted++ }
+            $write = Send-Blob $blobUrl 'PUT' $changed
+            # Send-Blob returns status 0 if no HTTP answer came back. The count of answers is for diagnostics only.
+            if ($write.status -ne 0) { $answered++ }
+            # Only an accepted write or a refusal shows what the storage does with the old SAS. A server error,
+            # a throttled write (429) or a conflict that can end does not.
+            if ($write.status -eq 201 -or (Test-Refusal $write)) { $definitive++ }
+            if ($write.status -eq 201) { $accepted++ }
             Start-Sleep -Milliseconds 500
         }
         # After the submit, the old SAS must not change, add or delete any data.
@@ -163,9 +172,9 @@ try {
                 add = Send-Blob (Get-BlobUrl $uri "added-$BlobName") 'PUT' $changed
                 delete = Send-Blob $blobUrl 'DELETE' $null
             }
-            # Only 403, 404 and 409 show that the old SAS lost access to the draft. Try again after any other
-            # answer, for example a timeout (0), a server error or an accepted write.
-            $open = @($final.Values | Where-Object { $_ -notin 403, 404, 409 }).Count -gt 0
+            # Only a refusal shows that the old SAS lost access to the draft. Try again after any other answer,
+            # for example a timeout (0), a server error, an accepted write or a conflict that can end.
+            $open = @($final.Values | Where-Object { -not (Test-Refusal $_) }).Count -gt 0
             if ($open) { Start-Sleep -Seconds 15 }
         } while ($open -and [DateTime]::UtcNow -lt $deadline)
         $result.accepted_writes = $accepted
@@ -196,7 +205,7 @@ try {
         if ($names.Count -ne 1 -or $names[0] -cne $BlobName) { throw 'Review data has other files' }
         $result.sha256 = $hash
     }
-    Write-Output ('AIRLOCK_PROBE_RESULT=' + ($result | ConvertTo-Json -Compress))
+    Write-Output ('AIRLOCK_PROBE_RESULT=' + ($result | ConvertTo-Json -Compress -Depth 3))
 } catch {
     # Do not emit exception text, request URLs, SAS tokens or response bodies.
     Write-Output "AIRLOCK_PROBE_FAILED=$stage"

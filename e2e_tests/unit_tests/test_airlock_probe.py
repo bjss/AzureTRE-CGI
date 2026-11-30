@@ -252,6 +252,8 @@ class ProbeCommandTests(unittest.IsolatedAsyncioTestCase):
             arm.request.assert_not_awaited()
 
 
+GONE = {"status": 404, "code": "ContainerNotFound"}
+DENIED = {"status": 403, "code": "AuthorizationPermissionMismatch"}
 TAMPER = {
     "phase": "tamper",
     "accepted_writes": 2,
@@ -259,7 +261,7 @@ TAMPER = {
     "answered_writes": 190,
     "attempted_writes": 200,
     "start_delay_seconds": 0,
-    "final": {"overwrite": 404, "add": 404, "delete": 404},
+    "final": {"overwrite": DENIED, "add": GONE, "delete": GONE},
 }
 
 
@@ -300,30 +302,38 @@ class TamperProbeTests(unittest.IsolatedAsyncioTestCase):
                 )
         arm.request.assert_not_awaited()
 
-    def test_the_final_tamper_loop_and_the_test_use_the_same_refusal_codes(self):
+    def test_the_tamper_probe_and_the_case_use_the_same_refusals(self):
         import re
 
         from e2e_tests import test_airlock_export_review as export
 
-        # The probe tries again until each final attempt gets one of these codes or the deadline passes.
-        loop = re.search(r"\$_ -notin ([0-9, ]+)\}", probe.SCRIPT.read_text())
-        self.assertIsNotNone(loop)
-        self.assertEqual(tuple(int(code) for code in loop.group(1).split(",")), export.REFUSAL_CODES)
+        script = probe.SCRIPT.read_text()
+        listed = re.search(r"^\$Refusals = (.+)$", script, re.M)
+        self.assertIsNotNone(listed)
+        refusals = (answer.strip("'").split(" ") for answer in listed.group(1).split(", "))
+        self.assertEqual(tuple((int(status), code) for status, code in refusals), export.REFUSALS)
+        # The write count and the final rounds of the probe use this one list.
+        self.assertIn("if ($write.status -eq 201 -or (Test-Refusal $write)) { $definitive++ }", script)
+        self.assertIn("$open = @($final.Values | Where-Object { -not (Test-Refusal $_) }).Count -gt 0", script)
 
     def test_the_tamper_probe_counts_only_writes_with_an_http_answer(self):
         script = probe.SCRIPT.read_text()
-        # Send-Blob returns 0 when no HTTP answer came back. Such a write is an attempt, not an answer.
-        self.assertIn("if ($null -eq $answer) { return 0 }", script)
-        self.assertIn("if ($code -ne 0) { $answered++ }", script)
+        # Send-Blob returns status 0 when no HTTP answer came back. Such a write is an attempt, not an answer.
+        self.assertIn("if ($null -eq $answer) { return [ordered]@{status = 0; code = ''} }", script)
+        self.assertIn("if ($write.status -ne 0) { $answered++ }", script)
         self.assertIn("$result.answered_writes = $answered", script)
 
-    def test_tamper_evidence_needs_every_attempt_as_a_number(self):
+    def test_tamper_evidence_needs_the_status_and_the_error_code_of_every_attempt(self):
         def check(**overrides):
             return probe.probe_result(
                 resource=result(**{**TAMPER, **overrides}), phase="tamper", probe_id=PROBE_ID, expected_hash=HASH
             )
 
-        self.assertEqual(check()["final"]["overwrite"], 404)
+        self.assertEqual(check()["final"]["overwrite"], DENIED)
+        # An answer without a storage error code has an empty code.
+        self.assertEqual(
+            check(final={"overwrite": GONE, "add": {"status": 0, "code": ""}, "delete": GONE})["phase"], "tamper"
+        )
         self.assertEqual(check()["answered_writes"], 190)
         self.assertEqual(check()["definitive_writes"], 150)
         for key in ("answered_writes", "definitive_writes"):
@@ -344,8 +354,17 @@ class TamperProbeTests(unittest.IsolatedAsyncioTestCase):
             {"definitive_writes": 191},
             {"accepted_writes": 151, "definitive_writes": 150, "answered_writes": 190},
             {"start_delay_seconds": "0"},
-            {"final": {"overwrite": 404, "add": 404}},
-            {"final": {"overwrite": "404", "add": 404, "delete": 404}},
+            {"final": {"overwrite": GONE, "add": GONE}},
+            # A status without the storage error code does not show the cause of a refusal.
+            {"final": {"overwrite": 404, "add": 404, "delete": 404}},
+            {"final": {"overwrite": {"status": 404}, "add": GONE, "delete": GONE}},
+            {"final": {"overwrite": {"status": "404", "code": "ContainerNotFound"}, "add": GONE, "delete": GONE}},
+            {"final": {"overwrite": {"status": 404, "code": None}, "add": GONE, "delete": GONE}},
+            {"final": {"overwrite": {**GONE, "extra": True}, "add": GONE, "delete": GONE}},
+            # The case logs the error code. It must not hold other text from the VM.
+            {"final": {"overwrite": {"status": 404, "code": "Container Not Found"}, "add": GONE, "delete": GONE}},
+            {"final": {"overwrite": {"status": 404, "code": "ContainerNotFound\n"}, "add": GONE, "delete": GONE}},
+            {"final": {"overwrite": {"status": 404, "code": "a" * 65}, "add": GONE, "delete": GONE}},
             {"sha256": "0" * 64},
             # The evidence must come from the tamper phase of this probe.
             {"phase": "read"},
@@ -563,18 +582,36 @@ class ProbeScriptTests(unittest.TestCase):
                 self.assertTrue(all(request[:2] == ("PUT", self.BLOB) for request in self.requests))
 
     def test_the_tamper_probe_counts_accepts_and_refusals_apart_from_other_answers(self):
-        # Status 0 is a write without an HTTP answer.
-        window = [500, 429, 201, 403, 503, 404, 409, 0, 201, 400]
-        # The first final round has an answer that is not a refusal, so the probe tries the three requests again.
-        rounds = [500, 404, 404, 403, 404, 409]
-        self.answer_with(*((status, None) for status in window + rounds))
+        gone, denied = (404, "ContainerNotFound"), (403, "AuthorizationPermissionMismatch")
+        window = [
+            (500, "InternalError"),
+            (429, None),
+            (201, None),
+            denied,
+            (503, "ServerBusy"),
+            gone,
+            # Status 0 is a write without an HTTP answer.
+            (0, None),
+            # These answers have the status of a refusal, but the cause can end or is not the access of the SAS.
+            (409, "PendingCopyOperation"),
+            (409, "ContainerBeingDeleted"),
+            (403, "AuthorizationFailure"),
+        ]
+        # The first two final rounds have an answer that is not a refusal, so the probe tries the three requests again.
+        rounds = [
+            *((409, "PendingCopyOperation"), gone, gone),
+            # The storage gives this answer to a delete with access, if the blob is not there.
+            *(denied, gone, (404, "BlobNotFound")),
+            *(denied, gone, denied),
+        ]
+        self.answer_with(*window, *rounds)
         code, line = self.run_script("tamper", "-StartAt", self.START)
         self.assertEqual(code, 0, line)
         final = [("PUT", self.BLOB), ("PUT", self.ADDED), ("DELETE", self.BLOB)]
         self.assertEqual(
             self.requests,
-            [("PUT", self.BLOB, status) for status in window]
-            + [(*request, status) for request, status in zip(final * 2, rounds)],
+            [("PUT", self.BLOB, status) for status, _ in window]
+            + [(*request, status) for request, (status, _) in zip(final * 3, rounds)],
         )
         evidence = json.loads(line.removeprefix(probe.MARKER))
         self.assertEqual(
@@ -583,12 +620,33 @@ class ProbeScriptTests(unittest.TestCase):
                 "phase": "tamper",
                 "probe": PROBE_ID,
                 "sha256": HASH,
-                "accepted_writes": 2,
-                "definitive_writes": 5,
+                "accepted_writes": 1,
+                "definitive_writes": 3,
                 "answered_writes": 9,
                 "attempted_writes": 10,
                 "start_delay_seconds": 0,
-                "final": {"overwrite": 403, "add": 404, "delete": 409},
+                "final": {"overwrite": DENIED, "add": GONE, "delete": DENIED},
             },
         )
         self.assertIs(probe.tamper_evidence(evidence, PROBE_ID, HASH), evidence)
+
+    def test_a_conflict_that_does_not_end_gives_no_refusal(self):
+        from e2e_tests import test_airlock_export_review as export
+
+        # This answer says that the request met a conflict. It does not say that the old SAS lost access.
+        self.answer_with((409, "PendingCopyOperation"))
+        code, line = self.run_script("tamper", "-StartAt", self.START)
+        self.assertEqual(code, 0, line)
+        evidence = probe.tamper_evidence(json.loads(line.removeprefix(probe.MARKER)), PROBE_ID, HASH)
+        self.assertEqual(
+            [
+                evidence[count]
+                for count in ("attempted_writes", "answered_writes", "definitive_writes", "accepted_writes")
+            ],
+            [10, 10, 0, 0],
+        )
+        # The probe tries the three final requests again each 15 seconds until its 10-minute deadline.
+        self.assertEqual(len(self.requests), 10 + 40 * 3)
+        pending = {"status": 409, "code": "PendingCopyOperation"}
+        self.assertEqual(evidence["final"], {"overwrite": pending, "add": pending, "delete": pending})
+        self.assertNotIn((409, "PendingCopyOperation"), export.REFUSALS)

@@ -22,6 +22,8 @@ REVIEW = "55555555-5555-4555-8555-555555555555"
 SUBSCRIPTION = "00000000-0000-4000-8000-000000000000"
 WORKSPACE_PATH = f"/workspaces/{WORKSPACE}"
 SERVICE_PATH = f"{WORKSPACE_PATH}/workspace-services/{SERVICE}"
+GONE = {"status": 404, "code": "ContainerNotFound"}
+DENIED = {"status": 403, "code": "AuthorizationPermissionMismatch"}
 
 
 def token(roles):
@@ -41,7 +43,7 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.events = []
         self.identity = token(["WorkspaceOwner", "AirlockManager"])
-        self.tamper_final = {"overwrite": 404, "add": 404, "delete": 404}
+        self.tamper_final = {"overwrite": DENIED, "add": GONE, "delete": DENIED}
         self.tamper_attempts = 200
         self.tamper_answered = 200
         self.tamper_definitive = 200
@@ -347,7 +349,7 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("review", self.events)
 
     async def test_an_old_draft_sas_that_still_writes_after_the_submit_fails_before_review(self):
-        self.tamper_final = {"overwrite": 201, "add": 404, "delete": 404}
+        self.tamper_final = {"overwrite": {"status": 201, "code": ""}, "add": GONE, "delete": GONE}
         with self.assertRaisesRegex(AssertionError, "still changes data after the submit"):
             await export.test_airlock_export_review_vm_flow(True)
         self.assertNotIn("review", self.events)
@@ -404,12 +406,46 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("also failed: RuntimeError('delete failed')" in note for note in notes), notes)
 
     async def test_an_answer_that_is_not_a_refusal_fails_before_review(self):
-        # A server error or no HTTP answer does not show that the old SAS lost access.
-        for code in (0, 500, 503, 400):
-            with self.subTest(code=code):
+        for status, code in (
+            # A server error or no HTTP answer does not show that the old SAS lost access.
+            (0, ""),
+            (500, "InternalError"),
+            (503, "ServerBusy"),
+            (400, "InvalidHeaderValue"),
+            # A conflict can end.
+            (409, "PendingCopyOperation"),
+            (409, "ContainerBeingDeleted"),
+            # The storage gives this answer to a delete with access, if the blob is not there.
+            (404, "BlobNotFound"),
+            # A network rule gives this answer. It does not come from the access of the SAS.
+            (403, "AuthorizationFailure"),
+            # An expired SAS gives this answer. It does not come from the submit.
+            (403, "AuthenticationFailed"),
+            # The status alone, or with the error code of another status, does not show the cause.
+            (403, ""),
+            (404, ""),
+            (409, "ContainerNotFound"),
+        ):
+            with self.subTest(status=status, code=code):
                 self.events.clear()
-                self.tamper_final = {"overwrite": 404, "add": code, "delete": 409}
-                with self.assertRaisesRegex(AssertionError, "got no refusal from the storage"):
+                self.tamper_final = {"overwrite": GONE, "add": DENIED, "delete": {"status": status, "code": code}}
+                with self.assertRaisesRegex(AssertionError, "does not show that it lost access"):
+                    await export.test_airlock_export_review_vm_flow(True)
+                self.assertNotIn("review", self.events)
+
+    async def test_a_conflict_that_does_not_end_fails_before_review(self):
+        pending = {"status": 409, "code": "PendingCopyOperation"}
+        self.tamper_final = {"overwrite": pending, "add": pending, "delete": pending}
+        for definitive, message in (
+            # The probe counts no write with this answer as an accept or a refusal.
+            (0, "The storage accepted or refused no write through the old draft SAS"),
+            # The conflict started after the writes. The final attempts keep it until the deadline of the probe.
+            (200, "does not show that it lost access"),
+        ):
+            with self.subTest(definitive=definitive):
+                self.events.clear()
+                self.tamper_definitive = definitive
+                with self.assertRaisesRegex(AssertionError, message):
                     await export.test_airlock_export_review_vm_flow(True)
                 self.assertNotIn("review", self.events)
 

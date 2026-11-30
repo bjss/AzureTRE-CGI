@@ -45,8 +45,10 @@ TAMPER_LEAD_SECONDS = 150
 TAMPER_CLOCK_MARGIN_SECONDS = 2
 # The probe writes for 120 seconds. A later start can miss the first minutes after the submit.
 TAMPER_MAX_START_DELAY_SECONDS = 30
-# The storage refuses an old draft SAS with these codes after the processor deletes the draft.
-REFUSAL_CODES = (403, 404, 409)
+# Only these answers show that an old draft SAS lost access after the processor deletes the draft. The draft container
+# is gone, or the role condition of the signer cannot read its metadata. Other answers with HTTP 403, 404 or 409 have
+# another cause or can change later, for example 409 PendingCopyOperation or 409 ContainerBeingDeleted.
+REFUSALS = ((403, "AuthorizationPermissionMismatch"), (404, "ContainerNotFound"))
 CLEANUP_RESERVE_SECONDS = 120 * 60
 REVIEW_TEMPLATE = "tre-service-guacamole-export-reviewvm"
 VM_PAYLOAD = {
@@ -385,16 +387,18 @@ async def test_airlock_export_review_vm_flow(verify):
             )
             # A write without an HTTP answer does not show what the storage does with the old SAS.
             assert evidence["answered_writes"] > 0, "The storage answered no write through the old draft SAS"
-            # A server error or a throttled write is an answer, but it does not show the access of the old SAS.
+            # A server error, a throttled write or a conflict that can end is an answer, but it does not show the
+            # access of the old SAS.
             assert evidence["definitive_writes"] > 0, (
                 "The storage accepted or refused no write through the old draft SAS. "
                 f"It answered {evidence['answered_writes']} writes with other codes."
             )
-            assert not any(200 <= code < 300 for code in evidence["final"].values()), (
+            final = [(answer["status"], answer["code"]) for answer in evidence["final"].values()]
+            assert not any(200 <= status < 300 for status, _ in final), (
                 f"The old draft SAS still changes data after the submit: {evidence['final']}"
             )
-            assert all(code in REFUSAL_CODES for code in evidence["final"].values()), (
-                f"The old draft SAS got no refusal from the storage after the submit: {evidence['final']}"
+            assert all(answer in REFUSALS for answer in final), (
+                f"An answer to the old draft SAS after the submit does not show that it lost access: {evidence['final']}"
             )
             async with asyncio.timeout(15 * 60):
                 await wait_for_status(airlock_strings.IN_REVIEW_STATUS, token, workspace_path, request_id, verify)
