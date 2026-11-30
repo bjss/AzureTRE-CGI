@@ -445,11 +445,20 @@ class ProbeScriptTests(unittest.TestCase):
     """Run the real probe script against a local storage double."""
 
     BLOB = "/draft/export-probe.txt"
-    # The doubles replace the private DNS check and make each wait short. They come before the main block.
+    ADDED = "/draft/added-export-probe.txt"
+    # The test clock starts 1 second before this time.
+    START = "2026-10-24T01:02:03Z"
+    # The doubles replace the private DNS check and the clock. They come before the main block.
+    # The test clock moves only when the script sleeps, so the count of the requests does not depend on the speed of
+    # the runner.
     MAIN = "\ntry {\n    if ($BlobName.EndsWith('.')"
     DOUBLES = (
         "\nfunction Assert-DraftUrl { return [Uri]$env:PROBE_TEST_URL }"
-        "\nfunction Start-Sleep { [System.Threading.Thread]::Sleep(10) }\n"
+        f"\n$testTime = [DateTime]::Parse('{START}').ToUniversalTime().AddSeconds(-1)"
+        "\nfunction Get-TestTime { return $script:testTime }"
+        "\nfunction Start-Sleep([int]$Seconds, [int]$Milliseconds) {"
+        "\n    $script:testTime = $script:testTime.AddSeconds($Seconds).AddMilliseconds($Milliseconds)"
+        "\n}\n"
     )
 
     def setUp(self):
@@ -466,6 +475,9 @@ class ProbeScriptTests(unittest.TestCase):
                 path = urlsplit(self.path).path
                 status, code = test.respond(self.command, path)
                 test.requests.append((self.command, path, status))
+                if not status:
+                    # Status 0 closes the connection without an HTTP answer.
+                    return
                 self.send_response(status)
                 if code:
                     self.send_header("x-ms-error-code", code)
@@ -484,6 +496,11 @@ class ProbeScriptTests(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
+    def answer_with(self, *answers):
+        """Give these answers to the requests of the script, in this order. The last answer repeats."""
+        self.requests.clear()
+        self.respond = lambda method, path: answers[min(len(self.requests), len(answers) - 1)]
+
     def run_script(self, phase, *extra):
         import os
         import subprocess
@@ -492,11 +509,15 @@ class ProbeScriptTests(unittest.TestCase):
         source = probe.SCRIPT.read_text()
         for old, new in (
             (self.MAIN, self.DOUBLES + self.MAIN),
-            ("$TamperSeconds = 120\n", "$TamperSeconds = 2\n"),
-            ("[DateTime]::UtcNow.AddMinutes(5)", "[DateTime]::UtcNow.AddSeconds(2)"),
+            # One write each 0.5 seconds gives 10 writes.
+            ("$TamperSeconds = 120\n", "$TamperSeconds = 5\n"),
         ):
             self.assertEqual(source.count(old), 1, old)
             source = source.replace(old, new)
+        source = source.replace("[DateTime]::UtcNow", "(Get-TestTime)")
+        # The script must read the time from the test clock only.
+        for clock in ("UtcNow", "::Now", "Get-Date"):
+            self.assertNotIn(clock, source)
         environment = {name: value for name, value in os.environ.items() if "proxy" not in name.lower()}
         environment["PROBE_TEST_URL"] = f"http://127.0.0.1:{self.server.server_address[1]}/draft?sig=test"
         with tempfile.TemporaryDirectory() as folder:
@@ -519,15 +540,15 @@ class ProbeScriptTests(unittest.TestCase):
         missing = (404, "ContainerNotFound")
         # The role condition of the signer reads the container metadata. Before the container exists it can refuse.
         not_ready = (403, "AuthorizationPermissionMismatch")
-        for name, answers, passes, retried in (
-            ("container appears", [not_ready, missing, not_ready, (201, None)], True, True),
-            ("access stays refused", [not_ready], False, True),
-            ("other refusal", [(403, "AuthorizationFailure")], False, False),
-            ("refusal without a code", [(403, None)], False, False),
+        # The upload tries again each 10 seconds for 5 minutes, so the last of 31 requests comes at the deadline.
+        for name, answers, passes, requests in (
+            ("container appears", [not_ready, missing, not_ready, (201, None)], True, 4),
+            ("access stays refused", [not_ready], False, 31),
+            ("other refusal", [(403, "AuthorizationFailure")], False, 1),
+            ("refusal without a code", [(403, None)], False, 1),
         ):
             with self.subTest(name=name):
-                self.requests.clear()
-                self.respond = lambda method, path, answers=answers: answers[min(len(self.requests), len(answers) - 1)]
+                self.answer_with(*answers)
                 code, line = self.run_script("upload")
                 if passes:
                     self.assertEqual(code, 0, line)
@@ -538,40 +559,36 @@ class ProbeScriptTests(unittest.TestCase):
                     self.assertEqual([status for *_, status in self.requests], [403, 404, 403, 201])
                 else:
                     self.assertEqual((code, line), (1, f"{probe.FAILED}upload"))
-                    self.assertEqual(len(self.requests) > 1, retried)
+                self.assertEqual(len(self.requests), requests)
                 self.assertTrue(all(request[:2] == ("PUT", self.BLOB) for request in self.requests))
 
     def test_the_tamper_probe_counts_accepts_and_refusals_apart_from_other_answers(self):
-        from datetime import datetime, timedelta, timezone
-        from itertools import cycle
-
-        codes = cycle((500, 429, 201, 403, 503, 404, 409))
-        final = []
-
-        def respond(method, path):
-            # The add of the final round ends the window. From then on the storage refuses each request.
-            if path.endswith("/added-export-probe.txt") or final:
-                final.append(path)
-                return 404, "ContainerNotFound"
-            return next(codes), None
-
-        self.respond = respond
-        start = (datetime.now(timezone.utc) + timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        code, line = self.run_script("tamper", "-StartAt", start)
+        # Status 0 is a write without an HTTP answer.
+        window = [500, 429, 201, 403, 503, 404, 409, 0, 201, 400]
+        # The first final round has an answer that is not a refusal, so the probe tries the three requests again.
+        rounds = [500, 404, 404, 403, 404, 409]
+        self.answer_with(*((status, None) for status in window + rounds))
+        code, line = self.run_script("tamper", "-StartAt", self.START)
         self.assertEqual(code, 0, line)
-        evidence = json.loads(line.removeprefix(probe.MARKER))
-        # The first overwrite of the final round comes before its add.
-        window = [status for *_, status in self.requests[: -len(final) - 1]]
-        self.assertGreater(len(window), 6)
-        self.assertEqual(evidence["attempted_writes"], len(window))
-        self.assertEqual(evidence["answered_writes"], len(window))
-        self.assertEqual(evidence["definitive_writes"], sum(status in (201, 403, 404, 409) for status in window))
-        self.assertEqual(evidence["accepted_writes"], window.count(201))
-        self.assertLess(evidence["definitive_writes"], evidence["answered_writes"])
-        # The first overwrite of the final round can get any code. The probe tries again after a code that is not
-        # a refusal.
-        self.assertIn(evidence["final"]["overwrite"], (403, 404, 409))
-        self.assertEqual((evidence["final"]["add"], evidence["final"]["delete"]), (404, 404))
+        final = [("PUT", self.BLOB), ("PUT", self.ADDED), ("DELETE", self.BLOB)]
         self.assertEqual(
-            probe.tamper_evidence(evidence, PROBE_ID, HASH)["definitive_writes"], evidence["definitive_writes"]
+            self.requests,
+            [("PUT", self.BLOB, status) for status in window]
+            + [(*request, status) for request, status in zip(final * 2, rounds)],
         )
+        evidence = json.loads(line.removeprefix(probe.MARKER))
+        self.assertEqual(
+            evidence,
+            {
+                "phase": "tamper",
+                "probe": PROBE_ID,
+                "sha256": HASH,
+                "accepted_writes": 2,
+                "definitive_writes": 5,
+                "answered_writes": 9,
+                "attempted_writes": 10,
+                "start_delay_seconds": 0,
+                "final": {"overwrite": 403, "add": 404, "delete": 409},
+            },
+        )
+        self.assertIs(probe.tamper_evidence(evidence, PROBE_ID, HASH), evidence)
