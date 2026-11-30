@@ -462,6 +462,22 @@ class WorkflowDeadlineTests(unittest.TestCase):
             "EXPORT_REVIEW_VALIDATION_DEADLINE=${{ env.EXPORT_REVIEW_VALIDATION_DEADLINE }}", run["with"]["COMMAND"]
         )
 
+    def test_custom_job_sets_and_passes_the_deadline_of_the_job(self):
+        # A marker selection runs the case in the custom job. Earlier cases of the same job use part of its time.
+        root = Path(__file__).resolve().parents[2]
+        job = yaml.safe_load((root / ".github/workflows/deploy_tre_reusable.yml").read_text())["jobs"][
+            "e2e_tests_custom"
+        ]
+        names = [step["name"] for step in job["steps"]]
+        reserve = next(step for step in job["steps"] if step["name"] == "Reserve lifecycle cleanup and reporting time")
+        run = next(step for step in job["steps"] if step["name"] == "Run E2E Tests")
+        self.assertIn("270 * 60", reserve["run"])
+        self.assertIn('echo "EXPORT_REVIEW_VALIDATION_DEADLINE=${deadline}"', reserve["run"])
+        self.assertLess(names.index(reserve["name"]), names.index("Checkout"))
+        self.assertIn(
+            "EXPORT_REVIEW_VALIDATION_DEADLINE=${{ env.EXPORT_REVIEW_VALIDATION_DEADLINE }}", run["with"]["COMMAND"]
+        )
+
 
 class ExportDeadlineTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

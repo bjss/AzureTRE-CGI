@@ -207,7 +207,7 @@ The case then waits for automatic VM deletion.
 Both VM bundle versions must match the checkout. The case reads the registered versions before it creates a resource. The evidence report records the deployed versions.
 Recovery cleanup cannot turn failed automatic deletion into a passing result.
 
-The bundle job sets a 270-minute absolute deadline before container startup.
+The bundle job and the custom marker job set a 270-minute absolute deadline before container startup.
 Provisioning and validation stop with 120 minutes reserved for cleanup, within the 300-minute job limit.
 Local runs start that budget when the case begins. Failed setup and probes also trigger bounded cleanup.
 Each owned resource, also the export review VM, receives a share of the remaining cleanup time, so one stalled delete cannot consume the entire reserve.
