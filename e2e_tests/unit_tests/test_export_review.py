@@ -570,7 +570,14 @@ class ExportDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events, [])
 
 
+APPROVED = f"https://stalairlocktretest.blob.core.windows.net/{REQUEST}"
+REQUEST_ENDPOINT = f"/api{WORKSPACE_PATH}/requests/{REQUEST}"
+
+
 class ApprovedCopyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(export.config, "TRE_ID", "tre-test"))
+
     async def test_the_approved_copy_reads_keep_the_sas_out_of_the_log(self):
         import hashlib
         import logging
@@ -585,13 +592,16 @@ class ApprovedCopyTests(unittest.IsolatedAsyncioTestCase):
                 else httpx.Response(200, content=content)
             )
         )
-        link = {"containerUrl": f"https://stalairlocktre.blob.core.windows.net/{REQUEST}?sig=secret-sas-value"}
+        link = {"containerUrl": f"{APPROVED}?sig=secret-sas-value"}
         with (
-            patch.object(export, "get_request", AsyncMock(return_value=link)),
+            patch.object(export, "get_request", AsyncMock(return_value=link)) as get_request,
             patch.object(export, "AsyncClient", lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs)),
             self.assertLogs(level=logging.DEBUG) as logs,
         ):
-            await export.assert_approved_copy("/endpoint", "token", True, "a.txt", hashlib.sha256(content).hexdigest())
+            await export.assert_approved_copy(
+                REQUEST_ENDPOINT, REQUEST, "token", True, "a.txt", hashlib.sha256(content).hexdigest()
+            )
+        get_request.assert_awaited_once_with(REQUEST_ENDPOINT + "/link", "token", True, 200)
         self.assertNotIn("secret-sas-value", "\n".join(logs.output))
         self.assertEqual(logging.getLogger("httpx").level, logging.NOTSET)
 
@@ -601,13 +611,13 @@ class ApprovedCopyTests(unittest.IsolatedAsyncioTestCase):
 
         transport = httpx.MockTransport(lambda request: httpx.Response(403))
         signature = os.urandom(16).hex()
-        link = {"containerUrl": f"https://stalairlocktre.blob.core.windows.net/{REQUEST}?sv=2024&sig={signature}"}
+        link = {"containerUrl": f"{APPROVED}?sv=2024&sig={signature}"}
         with (
             patch.object(export, "get_request", AsyncMock(return_value=link)),
             patch.object(export, "AsyncClient", lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs)),
         ):
             try:
-                await export.assert_approved_copy("/endpoint", "token", True, "a.txt", "hash")
+                await export.assert_approved_copy(REQUEST_ENDPOINT, REQUEST, "token", True, "a.txt", "hash")
             except AssertionError as error:
                 # pytest makes this report for the job log and the JUnit file. Only the frames of the case count,
                 # because this test has the signature in its own variables.
@@ -641,7 +651,7 @@ class ApprovedCopyTests(unittest.IsolatedAsyncioTestCase):
                 )
 
             transport = httpx.MockTransport(respond)
-            link = {"containerUrl": f"https://stalairlocktre.blob.core.windows.net/{REQUEST}?sig=test"}
+            link = {"containerUrl": f"{APPROVED}?sig=test"}
             with (
                 self.subTest(error=error),
                 patch.object(export, "get_request", AsyncMock(return_value=link)),
@@ -649,6 +659,43 @@ class ApprovedCopyTests(unittest.IsolatedAsyncioTestCase):
             ):
                 if error:
                     with self.assertRaisesRegex(AssertionError, error):
-                        await export.assert_approved_copy("/endpoint", "token", True, "a.txt", expected)
+                        await export.assert_approved_copy(REQUEST_ENDPOINT, REQUEST, "token", True, "a.txt", expected)
                 else:
-                    await export.assert_approved_copy("/endpoint", "token", True, "a.txt", expected)
+                    await export.assert_approved_copy(REQUEST_ENDPOINT, REQUEST, "token", True, "a.txt", expected)
+
+    async def test_a_link_to_another_account_or_container_fails_before_any_read(self):
+        import hashlib
+
+        import httpx
+
+        content = b"Synthetic export"
+        reads = []
+
+        def respond(request):
+            # The in-review copy has the same file, so only the link check can find the wrong place.
+            reads.append(request)
+            return (
+                httpx.Response(200, text="<Name>a.txt</Name>")
+                if "comp=list" in str(request.url)
+                else httpx.Response(200, content=content)
+            )
+
+        transport = httpx.MockTransport(respond)
+        for name, url in (
+            ("workspace account", f"https://stalairlockgtretest.blob.core.windows.net/{REQUEST}"),
+            ("account of another TRE", f"https://stalairlockother.blob.core.windows.net/{REQUEST}"),
+            ("draft container", f"https://stalairlocktretest.blob.core.windows.net/{REQUEST}-draft"),
+            ("container of another request", f"https://stalairlocktretest.blob.core.windows.net/{SEED}"),
+            ("HTTP", APPROVED.replace("https://", "http://")),
+            ("port", APPROVED.replace(".net/", ".net:443/")),
+        ):
+            with (
+                self.subTest(name=name),
+                patch.object(export, "get_request", AsyncMock(return_value={"containerUrl": f"{url}?sig=test"})),
+                patch.object(export, "AsyncClient", lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs)),
+                self.assertRaisesRegex(AssertionError, "not the container of this request in the core Airlock storage"),
+            ):
+                await export.assert_approved_copy(
+                    REQUEST_ENDPOINT, REQUEST, "token", True, "a.txt", hashlib.sha256(content).hexdigest()
+                )
+        self.assertEqual(reads, [])

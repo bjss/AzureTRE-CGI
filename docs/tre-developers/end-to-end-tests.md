@@ -206,6 +206,7 @@ The Airlock processor copies the draft some seconds after the submit. So the wri
 After the request reaches `in_review`, the case creates an export review VM in the same workspace.
 The review copy must hold only the submitted file with the submitted hash, also if a write after the submission passed.
 After the approval, the test runner lists and downloads the approved export through the API link. It must hold only the submitted file with the submitted hash.
+The link must use HTTPS and point to the container of the request in the core Airlock storage account.
 The case then waits for automatic VM deletion.
 Both VM bundle versions must match the checkout. The case reads the registered versions before it creates a resource. The evidence report records the deployed versions.
 Recovery cleanup cannot turn failed automatic deletion into a passing result.

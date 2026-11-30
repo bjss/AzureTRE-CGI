@@ -211,11 +211,23 @@ class HiddenText(str):
         return "'<hidden>'"
 
 
-async def assert_approved_copy(endpoint, token, verify, blob_name, expected_hash):
+async def assert_approved_copy(endpoint, request_id, token, verify, blob_name, expected_hash):
     """Download the approved export with its link and compare the file list and the content."""
     base, sas = (await get_request(endpoint + "/link", token, verify, 200))["containerUrl"].split("?", 1)
     # pytest shows the arguments of each function in a failure report.
     sas = HiddenText(sas)
+    # Airlock v2 keeps an approved export in the container of the request in the core Airlock storage account.
+    # A link to another account or container could read the review copy, so the hash check alone does not prove it.
+    # Only the part of the link before the SAS goes into a variable.
+    url = urlsplit(base)
+    if (
+        url.scheme != "https"
+        or url.netloc != f"stalairlock{config.TRE_ID.replace('-', '')}.blob.core.windows.net"
+        or url.path != f"/{request_id}"
+    ):
+        raise AssertionError(
+            "The approved export link is not the container of this request in the core Airlock storage"
+        )
     with no_request_urls_in_the_log():
         await read_approved_copy(base, sas, blob_name, expected_hash)
     LOGGER.info("The approved export has the submitted file only, with the submitted content")
@@ -386,5 +398,5 @@ async def test_airlock_export_review_vm_flow(verify):
             )
             async with asyncio.timeout(15 * 60):
                 await wait_for_status(airlock_strings.APPROVED_STATUS, token, workspace_path, request_id, verify)
-            await assert_approved_copy(endpoint, token, verify, probe["blob_name"], expected_hash)
+            await assert_approved_copy(endpoint, request_id, token, verify, probe["blob_name"], expected_hash)
             await wait_for_review_vm_deletion(review_path, token, verify)
