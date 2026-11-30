@@ -697,6 +697,20 @@ APPROVED = f"https://stalairlocktretest.blob.core.windows.net/{REQUEST}"
 REQUEST_ENDPOINT = f"/api{WORKSPACE_PATH}/requests/{REQUEST}"
 
 
+def blob_list(*names, encoded=(), marker=""):
+    """One part of a List Blobs answer in the format of Azure Storage, with its byte order mark."""
+    elements = [f"<Name>{name}</Name>" for name in names] + [f'<Name Encoded="true">{name}</Name>' for name in encoded]
+    blobs = "".join(
+        f"<Blob>{element}<Properties><BlobType>BlockBlob</BlobType></Properties></Blob>" for element in elements
+    )
+    return (
+        '\ufeff<?xml version="1.0" encoding="utf-8"?>'
+        f'<EnumerationResults ServiceEndpoint="https://stalairlocktretest.blob.core.windows.net/" ContainerName="{REQUEST}">'
+        f"<Blobs>{blobs}</Blobs>{f'<NextMarker>{marker}</NextMarker>' if marker else '<NextMarker />'}"
+        "</EnumerationResults>"
+    ).encode()
+
+
 class ApprovedCopyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.object(export.config, "TRE_ID", "tre-test"))
@@ -710,7 +724,7 @@ class ApprovedCopyTests(unittest.IsolatedAsyncioTestCase):
         content = b"Synthetic export"
         transport = httpx.MockTransport(
             lambda request: (
-                httpx.Response(200, text="<Name>a.txt</Name>")
+                httpx.Response(200, content=blob_list("a.txt"))
                 if "comp=list" in str(request.url)
                 else httpx.Response(200, content=content)
             )
@@ -759,24 +773,42 @@ class ApprovedCopyTests(unittest.IsolatedAsyncioTestCase):
 
         content = b"Synthetic export"
         expected = hashlib.sha256(content).hexdigest()
+        # The storage gives a marker as text that the client must not change.
+        marker = "2!8!next part+/="
         cases = (
-            ("<Name>a.txt</Name>", content, None),
-            ("<Name>a.txt</Name><Name>added-a.txt</Name>", content, "other files"),
-            ("<Name>a.txt</Name>", b"Changed", "changed"),
+            ("one file", [blob_list("a.txt")], content, None),
+            ("added file", [blob_list("a.txt", "added-a.txt")], content, "other files"),
+            ("changed file", [blob_list("a.txt")], b"Changed", "changed"),
+            ("no file", [blob_list()], content, "other files"),
+            # The storage gives a name with a character that XML cannot hold in a Name element with an attribute.
+            (
+                "added file with an encoded name",
+                [blob_list("a.txt", encoded=["b%EF%BF%BF.txt"])],
+                content,
+                "other files",
+            ),
+            # A part of the list with a marker is not the full list.
+            (
+                "added file in part two",
+                [blob_list("a.txt", marker=marker), blob_list("added-a.txt")],
+                content,
+                "other files",
+            ),
+            ("one file in part two", [blob_list(marker=marker), blob_list("a.txt")], content, None),
         )
-        for listing, blob, error in cases:
+        for name, parts, blob, error in cases:
+            markers = []
 
-            def respond(request, listing=listing, blob=blob):
-                return (
-                    httpx.Response(200, text=listing)
-                    if "comp=list" in str(request.url)
-                    else httpx.Response(200, content=blob)
-                )
+            def respond(request, parts=parts, blob=blob, markers=markers):
+                if "comp=list" not in str(request.url):
+                    return httpx.Response(200, content=blob)
+                markers.append(request.url.params.get("marker"))
+                return httpx.Response(200, content=parts[len(markers) - 1])
 
             transport = httpx.MockTransport(respond)
             link = {"containerUrl": f"{APPROVED}?sig=test"}
             with (
-                self.subTest(error=error),
+                self.subTest(name=name),
                 patch.object(export, "get_request", AsyncMock(return_value=link)),
                 patch.object(export, "AsyncClient", lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs)),
             ):
@@ -785,6 +817,8 @@ class ApprovedCopyTests(unittest.IsolatedAsyncioTestCase):
                         await export.assert_approved_copy(REQUEST_ENDPOINT, REQUEST, "token", True, "a.txt", expected)
                 else:
                     await export.assert_approved_copy(REQUEST_ENDPOINT, REQUEST, "token", True, "a.txt", expected)
+                # The case reads each part of the list, and asks for the next part with the marker of the storage.
+                self.assertEqual(markers, [None, marker][: len(parts)])
 
     async def test_a_link_to_another_account_or_container_fails_before_any_read(self):
         import hashlib
@@ -798,7 +832,7 @@ class ApprovedCopyTests(unittest.IsolatedAsyncioTestCase):
             # The in-review copy has the same file, so only the link check can find the wrong place.
             reads.append(request)
             return (
-                httpx.Response(200, text="<Name>a.txt</Name>")
+                httpx.Response(200, content=blob_list("a.txt"))
                 if "comp=list" in str(request.url)
                 else httpx.Response(200, content=content)
             )

@@ -9,10 +9,10 @@ import json
 import logging
 import math
 import os
-import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
+from xml.etree import ElementTree
 
 from httpx import AsyncClient
 import pytest
@@ -235,9 +235,20 @@ async def assert_approved_copy(endpoint, request_id, token, verify, blob_name, e
 
 async def read_approved_copy(base, sas, blob_name, expected_hash):
     async with AsyncClient(timeout=30) as client:
-        listing = await client.get(f"{base}?restype=container&comp=list&{sas}")
-        assert listing.status_code == 200, f"Listing the approved export failed with HTTP {listing.status_code}"
-        names = re.findall(r"<Name>([^<]+)</Name>", listing.text)
+        names = []
+        marker = ""
+        while True:
+            # The storage can give the list in parts. Each part but the last one gives the marker of the next part.
+            part = f"&marker={quote(marker, safe='')}" if marker else ""
+            listing = await client.get(f"{base}?restype=container&comp=list{part}&{sas}")
+            assert listing.status_code == 200, f"Listing the approved export failed with HTTP {listing.status_code}"
+            page = ElementTree.fromstring(listing.content)
+            # Each entry counts, also a name that the storage gives with an attribute.
+            names += [entry.findtext("Name") for entry in page.findall("Blobs/*")]
+            assert names in ([], [blob_name]), f"The approved export has other files: {names}"
+            marker = page.findtext("NextMarker")
+            if not marker:
+                break
         assert names == [blob_name], f"The approved export has other files: {names}"
         download = await client.get(f"{base}/{blob_name}?{sas}")
         assert download.status_code == 200, f"Reading the approved export failed with HTTP {download.status_code}"

@@ -205,7 +205,7 @@ The probe tries the three requests again for up to 10 minutes after any other an
 The Airlock processor copies the draft some seconds after the submit. So the writes of the probe come after that copy, and the case does not test writes during the copy.
 After the request reaches `in_review`, the case creates an export review VM in the same workspace.
 The review copy must hold only the submitted file with the submitted hash, also if a write after the submission passed.
-After the approval, the test runner lists and downloads the approved export through the API link. It must hold only the submitted file with the submitted hash.
+After the approval, the test runner lists and downloads the approved export through the API link. It reads each part of the blob list. The export must hold only the submitted file with the submitted hash.
 The link must use HTTPS and point to the container of the request in the core Airlock storage account.
 The case then waits for automatic VM deletion.
 Both VM bundle versions must match the checkout. The case reads the registered versions before it creates a resource. The evidence report records the deployed versions.
