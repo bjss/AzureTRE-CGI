@@ -89,7 +89,8 @@ def github_assertion():
     return response.json()["value"]
 
 
-def validate_vm(vm, vm_id, subscription_id, tre_id, workspace_id, service_id, resource_id):
+def validate_vm(vm, vm_id, subscription_id, tre_id, workspace_id, service_id, resource_id, *, label="SQL probe VM"):
+    # Other probes use this check too. The label names their VM in each message.
     expected = {
         "tre_id": tre_id,
         "tre_workspace_id": workspace_id,
@@ -98,11 +99,11 @@ def validate_vm(vm, vm_id, subscription_id, tre_id, workspace_id, service_id, re
     }
     group = f"/subscriptions/{subscription_id}/resourceGroups/rg-{tre_id}-ws-{workspace_id[-4:]}"
     if not re.fullmatch(re.escape(group) + r"/providers/Microsoft.Compute/virtualMachines/[a-zA-Z0-9-]+", vm_id, re.I):
-        raise ValueError("SQL probe VM is outside the expected workspace")
+        raise ValueError(f"{label} is outside the expected workspace")
     if vm.get("id", "").lower() != vm_id.lower() or any(vm.get("tags", {}).get(k) != v for k, v in expected.items()):
-        raise ValueError("SQL probe VM does not match the test-created resource")
+        raise ValueError(f"{label} does not match the test-created resource")
     if not vm.get("identity", {}).get("principalId"):
-        raise ValueError("SQL probe VM has no system-assigned identity")
+        raise ValueError(f"{label} has no system-assigned identity")
     return group
 
 

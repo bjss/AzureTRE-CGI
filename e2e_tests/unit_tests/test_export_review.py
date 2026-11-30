@@ -336,6 +336,33 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await export.test_airlock_export_review_vm_flow(True)
         self.assertNotIn("review", self.events)
 
+    async def test_a_failed_delete_of_the_cancelled_tamper_probe_keeps_its_note(self):
+        from e2e_tests.resources import airlock_probe
+
+        async def blocked(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        # The real probe helper. Its Run Command does not finish, and the delete after the cancel fails.
+        arm = SimpleNamespace(
+            request=AsyncMock(side_effect=blocked), delete=AsyncMock(side_effect=RuntimeError("delete failed"))
+        )
+        fake = self.probe.side_effect
+
+        async def probe(*args, phase, **kwargs):
+            if phase == "tamper":
+                return await airlock_probe.run_probe(arm, *args[1:], phase=phase, **kwargs)
+            return await fake(*args, phase=phase, **kwargs)
+
+        self.probe.side_effect = probe
+        with (
+            patch.object(export, "TAMPER_CLOCK_MARGIN_SECONDS", 10),
+            self.assertRaisesRegex(AssertionError, "less than 10 s before the planned start") as caught,
+        ):
+            await export.test_airlock_export_review_vm_flow(True)
+        arm.delete.assert_awaited_once()
+        notes = getattr(caught.exception, "__notes__", [])
+        self.assertTrue(any("also failed: RuntimeError('delete failed')" in note for note in notes), notes)
+
     async def test_an_answer_that_is_not_a_refusal_fails_before_review(self):
         # A server error or no HTTP answer does not show that the old SAS lost access.
         for code in (0, 500, 503, 400):
@@ -441,6 +468,12 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await export.test_airlock_export_review_vm_flow(True)
             self.probe.assert_not_awaited()
             setattr(self, field, False)
+
+    async def test_the_vm_checks_name_the_probe_vm(self):
+        self.wrong_owner = True
+        with self.assertRaisesRegex(ValueError, "^Probe VM does not match the test-created resource$"):
+            await export.test_airlock_export_review_vm_flow(True)
+        self.probe.assert_not_awaited()
 
     async def test_missing_review_role_fails_before_service_or_vm_creation(self):
         self.identity = token(["WorkspaceOwner"])

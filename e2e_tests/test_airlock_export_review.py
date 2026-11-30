@@ -2,7 +2,7 @@
 
 import asyncio
 import base64
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -188,7 +188,7 @@ async def owned_vm(arm, resource_path, template, workspace_id, service_id, token
     vm_id = properties["azure_resource_id"]
     vm = await arm.request("GET", vm_id, COMPUTE_API)
     subscription = properties.get("workspace_subscription_id") or os.environ["ARM_SUBSCRIPTION_ID"]
-    validate_vm(vm, vm_id, subscription, config.TRE_ID, workspace_id, service_id, resource_id)
+    validate_vm(vm, vm_id, subscription, config.TRE_ID, workspace_id, service_id, resource_id, label="Probe VM")
     return vm_id, vm["location"]
 
 
@@ -344,11 +344,16 @@ async def test_airlock_export_review_vm_flow(verify):
                     f"The submit ended less than {TAMPER_CLOCK_MARGIN_SECONDS} s before the planned start of the tamper writes"
                 )
                 evidence = await tamper
-            finally:
+            except BaseException as error:
                 if not tamper.done():
                     tamper.cancel()
-                    with suppress(asyncio.CancelledError):
+                    try:
                         await tamper
+                    except asyncio.CancelledError as stopped:
+                        # The delete of the cancelled Run Command can fail. Keep its note with this failure.
+                        for note in getattr(stopped, "__notes__", ()):
+                            error.add_note(note)
+                raise
             assert submitted["airlockRequest"]["status"] == airlock_strings.SUBMITTED_STATUS
             LOGGER.info(
                 "Old draft SAS after submission: %d of %d writes answered, %d accepted or refused, %d accepted, "
