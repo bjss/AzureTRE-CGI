@@ -123,9 +123,7 @@ jobs:
           TREID=$(python3 devops/scripts/ci_environment_id.py --with-prefix \
             --ref "$CI_GIT_REF" --location "$CI_LOCATION" --cloud "$CI_AZURE_ENVIRONMENT")
           echo "using id of: ${REFID} (TRE ID ${TREID}) for GitHub Ref: ${GITHUB_REF} in ${CI_LOCATION}"
-          echo "location=${CI_LOCATION}" >> "$GITHUB_OUTPUT"
-          echo "refid=${REFID}" >> "$GITHUB_OUTPUT"
-          echo "treid=${TREID}" >> "$GITHUB_OUTPUT"
+          printf 'location=%s\nrefid=%s\ntreid=%s\n' "$CI_LOCATION" "$REFID" "$TREID" >> "$GITHUB_OUTPUT"
 
   run-deploy-tre-not-main:
     name: "Deploy PR"
