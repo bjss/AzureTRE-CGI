@@ -30,6 +30,7 @@ on: # yamllint disable-line rule:truthy
         default: ci-location
         options:
           - ci-location
+          - uksouth
           - swedencentral
       e2eProcesses:
         description: The number of E2E processes/tests running in parallel
@@ -110,7 +111,7 @@ jobs:
           set -o pipefail
           set -o nounset
           case "${CI_REQUESTED_REGION:-ci-location}" in
-            ci-location|swedencentral) ;;
+            ci-location|uksouth|swedencentral) ;;
             *) echo "::error::Unsupported Azure deployment region"; exit 1 ;;
           esac
           # Debug output for checking SHA used in checks-action
