@@ -110,19 +110,23 @@ class Report:
                 continue
             yield name, self.checks.get(category, "Unknown"), self.results.get(address, self.missing)
 
-    def render(self, result, cleanup):
+    def render(self, outcome, cleanup, *, rows=None, notes=None):
         """Use a validated region code and fixed outcome labels supplied by the runner."""
+        if rows is None:
+            rows = self.rows()
+        if notes is None:
+            notes = self.notes
         lines = [
             f"### `{self.region}`",
             "",
-            f"**{result}** · Cleanup **{cleanup}**",
+            f"**{outcome}** · Cleanup **{cleanup}**",
             "",
             "| Resource | Preflight | Terraform creation |",
             "| --- | --- | --- |",
         ]
-        for name, check, creation in self.rows():
+        for name, check, creation in rows:
             lines.append(f"| {name} | {check} | {creation} |")
-        if self.notes:
+        if notes:
             lines.append("")
-            lines.extend(f"- {note}" for note in sorted(self.notes))
+            lines.extend(f"- {note}" for note in sorted(notes))
         return "\n".join(lines) + "\n\n"

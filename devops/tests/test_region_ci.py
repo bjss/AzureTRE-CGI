@@ -139,3 +139,50 @@ class RegionWorkflowTests(unittest.TestCase):
             ci.main("recover")
         self.azure.request.assert_not_called()
         self.assertFalse(flow.marker.exists())
+        fallback = (self.root / "capacity-summary/uksouth-failed.md").read_text()
+        self.assertIn("Interrupted or incomplete", fallback)
+        self.assertIn("Verified absent", fallback)
+        self.assertNotIn("Not attempted", fallback)
+
+    def test_recovery_recreates_missing_markdown_from_saved_results(self):
+        flow = ci.Workflow("uksouth")
+        flow.record(self.probe_id)
+        flow.results["azurerm_servicebus_namespace.probe"] = "Created"
+        flow.publish("Allocation unconfirmed", False)
+        report = self.root / "capacity-summary/uksouth-failed.md"
+        report.unlink()
+        with patch.object(ci, "cleanup"):
+            ci.main("recover")
+        text = report.read_text()
+        self.assertIn("Premium Service Bus | No check | Created", text)
+        self.assertIn("Cleanup **Verified absent**", text)
+
+    def test_recovery_preserves_partial_results_and_only_updates_cleanup(self):
+        def partial_deployment(azure, region, sku, include_workspace, *, workflow):
+            workflow.record(self.probe_id)
+            workflow.preflight(["App Service P1v2 0/10 used", "Cosmos DB non-zonal access allowed"], [])
+            workflow.results['azurerm_service_plan.plan["api"]'] = "Created"
+            workflow.results['azurerm_service_plan.plan["airlock"]'] = "No available instances"
+            workflow.notes.add("The VM size has zone restrictions.")
+            raise ci.CleanupError("Temporary deletion failure")
+
+        with (
+            patch.dict(os.environ, MODE="deploy"),
+            patch.object(ci, "inspect_region", return_value=True),
+            patch.object(ci, "deploy", side_effect=partial_deployment),
+            self.assertRaises(ci.CleanupError),
+        ):
+            ci.main("probe")
+        directory = self.root / "capacity-summary"
+        report = directory / "uksouth-failed.md"
+        summary = directory / "uksouth.json"
+        before = report.read_text()
+        prior = json.loads(summary.read_text())
+        self.assertIn("Quota available | Created", before)
+        self.assertEqual(prior["cleanup"], "Unconfirmed")
+
+        with patch.object(ci, "cleanup"):
+            ci.main("recover")
+        self.assertEqual(report.read_text(), before.replace("Cleanup **Unconfirmed**", "Cleanup **Verified absent**"))
+        self.assertEqual(json.loads(summary.read_text()), {**prior, "cleanup": "Verified absent"})
+        self.assertFalse((directory / "uksouth-ok.md").exists())

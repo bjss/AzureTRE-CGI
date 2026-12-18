@@ -33,6 +33,8 @@ class Workflow(Report):
         run = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
         self.owner = f"{os.environ['GITHUB_REPOSITORY_ID']}-{run}"
         self.marker = Path(os.environ["RUNNER_TEMP"]) / f"capacity-{run}-{region}.id"
+        self.directory = Path(os.environ["RUNNER_TEMP"]) / "capacity-summary"
+        self.summary = self.directory / f"{region}.json"
 
     def record(self, probe_id):
         with self.marker.open("x") as record:
@@ -51,21 +53,33 @@ class Workflow(Report):
             raise ValueError("Invalid recovery record")
         cleanup(Azure(os.environ["AZURE_SUBSCRIPTION_ID"]), probe_id, self.region, self.owner)
         self.confirm_cleanup()
-        self.publish("Interrupted or incomplete", False)
+        if self.summary.exists():
+            data = json.loads(self.summary.read_text())
+            data["cleanup"] = self.cleanup_status
+            self.save_report(data, success=False)
+        else:
+            # A hard interruption can prevent the probe from publishing any events.
+            self.missing = "Unknown"
+            self.publish("Interrupted or incomplete", False)
 
     def publish(self, outcome, success):
         # Only allowlisted labels and region codes may enter public artifacts.
-        suffix = "ok" if success else "failed"
-        directory = Path(os.environ["RUNNER_TEMP"]) / "capacity-summary"
-        directory.mkdir(exist_ok=True)
-        (directory / f"{self.region}-{suffix}.md").write_text(self.render(outcome, self.cleanup_status))
         data = {
             "outcome": outcome,
             "cleanup": self.cleanup_status,
             "rows": list(self.rows()),
             "notes": sorted(self.notes),
         }
-        (directory / f"{self.region}.json").write_text(json.dumps(data))
+        self.save_report(data, success)
+
+    def save_report(self, data, success):
+        self.directory.mkdir(exist_ok=True)
+        # Publish JSON atomically first so recovery can restore the same Markdown after interruption.
+        pending = self.summary.with_suffix(".tmp")
+        pending.write_text(json.dumps(data))
+        pending.replace(self.summary)
+        suffix = "ok" if success else "failed"
+        (self.directory / f"{self.region}-{suffix}.md").write_text(self.render(**data))
 
     def run(self, mode):
         if mode not in ("check", "deploy"):
