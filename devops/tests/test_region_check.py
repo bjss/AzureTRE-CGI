@@ -68,6 +68,8 @@ class RegionCheckTests(unittest.TestCase):
         def fake_apply(directory, env):
             self.applied = True
             self.directory = directory
+            for filename in ("main.tf", "variables.tf", "outputs.tf", ".terraform.lock.hcl"):
+                self.assertEqual((directory / filename).read_bytes(), (runner.TERRAFORM / filename).read_bytes())
             self.assertFalse((directory / "key").exists())
             self.assertNotIn("TF_CLI_ARGS_apply", env)
             self.assertNotIn("ARM_CLIENT_ID", env)

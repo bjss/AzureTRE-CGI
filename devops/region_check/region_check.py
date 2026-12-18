@@ -183,7 +183,7 @@ def deploy(azure, region, vm_sku, include_workspace, *, workflow=None):
     group = f"rg-capacity-{probe_id}"
     with tempfile.TemporaryDirectory(prefix="tre-capacity-") as tmp:
         directory = Path(tmp)
-        for filename in ("main.tf", ".terraform.lock.hcl"):
+        for filename in ("main.tf", "variables.tf", "outputs.tf", ".terraform.lock.hcl"):
             shutil.copyfile(TERRAFORM / filename, directory / filename)
         # Ignore ambient state, workspace, command overrides and service principal settings.
         env = {k: v for k, v in os.environ.items() if not k.startswith(("TF_", "ARM_"))}
