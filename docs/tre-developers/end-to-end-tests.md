@@ -244,7 +244,8 @@ The Health job uses the SQL time limits with its own `HEALTH_VALIDATION_DEADLINE
 2. Select that branch in **Deploy Azure TRE (branch)**.
 3. Set `e2eBundle` to the exact Porter bundle name.
 4. Leave `e2eTestsCustomSelector` empty and set `e2eProcesses` to `1`.
-5. Keep `skipDeployment` false for a new branch environment.
+5. Use `region=ci-location` for the location configured on the GitHub environment, or select an alternate region.
+6. Keep `skipDeployment` false for a new branch environment. To reuse a deployment with `skipDeployment=true`, select the same branch and region.
 
 The workflow validates selection before deployment. It passes the bundle name as data in a JSON request, rather than embedding it in shell code.
 Prepared requests require every generated metadata field, a full checkout SHA and non-empty TRE, location and cloud identifiers.
