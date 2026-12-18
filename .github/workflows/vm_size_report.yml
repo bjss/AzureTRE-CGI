@@ -153,7 +153,7 @@ jobs:
           terraform fmt -check -recursive
           terraform init -backend=false -lockfile=readonly -input=false
           terraform validate
-          terraform test
+          TF_VAR_ssh_public_key="$(python3 ../ssh_key.py)" terraform test
 
   capacity:
     name: TRE capacity / ${{ matrix.region }}

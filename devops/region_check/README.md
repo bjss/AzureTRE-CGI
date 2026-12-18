@@ -152,7 +152,9 @@ the matching `probe_id` and the contents of the group. Never delete groups by pr
 python3 -m unittest discover -s devops/tests -p 'test_region*.py'
 terraform -chdir=devops/region_check/terraform init -backend=false -lockfile=readonly
 terraform -chdir=devops/region_check/terraform validate
-terraform -chdir=devops/region_check/terraform test
+TF_VAR_ssh_public_key="$(python3 devops/region_check/ssh_key.py)" terraform -chdir=devops/region_check/terraform test
 ```
 
 Initialisation downloads the pinned provider if needed. The tests use mocks and require no Azure login.
+AzureRM validates the VM public key even in a mocked plan. The tests and live probes use `ssh-keygen`
+to generate a fresh key pair for each run. The helper deletes both files before passing the public key to Terraform.

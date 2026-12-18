@@ -118,6 +118,16 @@ class RegionCheckTests(unittest.TestCase):
         ):
             runner.deploy(self.azure, "uksouth", "Standard_B2s_v2", True)
 
+    def test_fresh_ssh_key_files_are_removed_before_terraform(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tempfile, "tempdir", tmp):
+            first = runner.generate_public_key()
+            second = runner.generate_public_key()
+            self.assertNotEqual(first, second)
+            for public_key in (first, second):
+                self.assertTrue(public_key.startswith("ssh-rsa "))
+                self.assertEqual(len(public_key.splitlines()), 1)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
     def test_success_verifies_instance_then_waits_for_group_to_disappear(self):
         instances = {"value": [{"properties": {"provisioningState": "Succeeded"}}]}
         self.run_probe([None, instances, self.group, self.group, None])

@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 from uuid import UUID
 
 from preflight import check_region
+from ssh_key import generate_public_key
 
 
 TERRAFORM = Path(__file__).resolve().parent / "terraform"
@@ -241,23 +242,16 @@ def deploy(azure, region, vm_sku, include_workspace, *, workflow=None):
             check=True,
             timeout=300,
         )
-        subprocess.run(
-            ["ssh-keygen", "-q", "-t", "rsa", "-b", "3072", "-N", "", "-C", "capacity", "-f", "key"],
-            cwd=directory,
-            check=True,
-            timeout=30,
-        )
         variables = {
             "subscription_id": azure.subscription,
             "probe_id": probe_id,
             "location": region,
             "vm_sku": vm_sku,
             "include_workspace": include_workspace,
-            "ssh_public_key": (directory / "key.pub").read_text().strip(),
+            "ssh_public_key": generate_public_key(),
         }
         if workflow is not None:
             variables["workflow_run"] = workflow.owner
-        (directory / "key").unlink()
         (directory / "terraform.tfvars.json").write_text(json.dumps(variables))
         if azure.get(f"resourceGroups/{group}{GROUP_API}") is not None:
             raise RuntimeError(f"Refusing to reuse existing group {group}")

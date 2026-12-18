@@ -4,7 +4,6 @@ variables {
   subscription_id = "11111111-2222-3333-4444-555555555555"
   location        = "swedencentral"
   probe_id        = "0123456789abcdef"
-  ssh_public_key  = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDUWuU+xaOD6ZZti/b6WKKenplkKYgfQP50IK0T3621PEU9SBxnEqV+Tdi0FKkvTezCO8z8amBa8u6Z8DcKZig6JQ1N44PufqUyCpB7BFoFrDuhsyr6NY6rUeTixSbiEmGUUFVutCjxvU4lFOj2sQWPiLKBa/CG5sOLNpZXg16s9PvazgpU9jiJ5UT5Vhv9iYSRD+RtTFjNEMHEUNQ4amMbF81NAYncSkZTAFxX37GSmLWimPHzSVwkX/3jqemFKwUMYxYQ18NZ/bwQSyhxjj7sVS4y/e8ZC79QNNo481cnsMl6IpNwTkncXuRlyA6cTA4NCZtxibalYTniOSxt5I1F capacity-plan-test"
 }
 
 run "default_with_workspace" {
