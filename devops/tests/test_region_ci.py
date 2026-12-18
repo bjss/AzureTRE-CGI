@@ -22,6 +22,7 @@ class RegionWorkflowTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.azure = Mock(subscription="11111111-2222-3333-4444-555555555555", tenant="mock-tenant")
         self.probe_id = "0123456789abcdef"
+        self.private_log = io.StringIO()
         self.route = f"resourceGroups/rg-capacity-{self.probe_id}"
         self.group = {
             "id": f"/subscriptions/{self.azure.subscription}/{self.route}",
@@ -45,17 +46,55 @@ class RegionWorkflowTests(unittest.TestCase):
             patch.dict(os.environ, env),
             patch.object(ci, "Azure", return_value=self.azure),
             patch.object(sys, "stdout", io.StringIO()),
+            patch.object(sys, "stderr", self.private_log),
         ):
             item.start()
             self.addCleanup(item.stop)
 
     def test_region_dispatch(self):
-        with patch.dict(os.environ, REGION="ci-location", CI_LOCATION="UKSouth", MORE_REGIONS="northeurope, uksouth"):
+        with patch.dict(
+            os.environ, REGION="ci-location", CI_LOCATION=" UK South ", MORE_REGIONS="North Europe, uksouth"
+        ):
             ci.main("regions")
         self.assertEqual((self.root / "output").read_text().strip(), 'regions=["uksouth", "northeurope"]')
-        for value in ("", "../secret", "uksouth\nnew=value", "uksouth;echo"):
+        for value in ("", "../secret", "uksouth\nnew=value", "uk\nsouth", "uksouth\r\n", "uksouth;echo"):
             with self.assertRaises(ValueError):
                 ci.regions("none", value, "")
+
+    def test_capacity_rejects_other_clouds_before_scheduling_jobs(self):
+        with (
+            patch.dict(os.environ, AZURE_ENVIRONMENT="AzureUSGovernment"),
+            self.assertRaisesRegex(ValueError, "only AzureCloud"),
+        ):
+            ci.main("regions")
+        self.assertFalse((self.root / "output").exists())
+        ci.Azure.assert_not_called()
+
+    def test_private_exception_and_sanitised_failure_note(self):
+        for operation, outcome, note in (
+            ("Azure", "Azure session failed", "CICD identity"),
+            ("inspect_region", "Preflight failed", "permissions"),
+            ("deploy", "Deployment setup failed", "Terraform initialisation"),
+        ):
+            private = f"/subscriptions/{self.azure.subscription}/private-{operation}"
+            with (
+                self.subTest(operation=operation),
+                patch.dict(os.environ, MODE="deploy"),
+                patch.object(ci, "inspect_region", return_value=True),
+                patch.object(ci, operation, side_effect=RuntimeError(private)),
+                patch.object(sys, "stdout", io.StringIO()),
+            ):
+                ci.main("probe")
+                self.assertIn(private, self.private_log.getvalue())
+                with self.assertRaises(SystemExit):
+                    ci.main("verdict")
+                for filename in ("uksouth.json", "uksouth-failed.md"):
+                    report = (self.root / "capacity-summary" / filename).read_text()
+                    self.assertIn(outcome, report)
+                    self.assertIn(note, report)
+                    self.assertNotIn(self.azure.subscription, report)
+                self.assertIn(note, sys.stdout.getvalue().partition("###")[0])
+                self.assertNotIn(self.azure.subscription, sys.stdout.getvalue())
 
     def test_non_manual_and_unknown_mode_refused(self):
         for env in ({"GITHUB_EVENT_NAME": "push"}, {"GITHUB_EVENT_NAME": "pull_request"}, {"MODE": "invalid"}):
@@ -78,11 +117,45 @@ class RegionWorkflowTests(unittest.TestCase):
             )
             deploy.assert_not_called()
 
-    def test_earlier_failed_probe_can_continue_only_after_verified_cleanup(self):
+    def previous_probe(self, region, attempt):
+        previous = self.root / "previous-capacity"
+        marker = previous / f"capacity-started-{region}-{attempt}" / f"{region}-{attempt}.started"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(region)
+        report = previous / f"capacity-{region}-{attempt}" / f"{region}.json"
+        report.parent.mkdir()
+        return report
+
+    def test_parallel_probe_requires_an_active_sibling_in_the_same_attempt(self):
         previous = self.root / "previous-capacity"
         previous.mkdir()
-        (previous / "first.started").write_text("first")
-        report = previous / "first.json"
+        # A single marker is extracted without an artifact directory.
+        (previous / "first-1.started").write_text("first")
+        snapshot = self.root / "active-capacity"
+        snapshot.write_text("TRE capacity / firstwest\n")
+        self.assertFalse(ci.prior_cleanup_confirmed(previous))
+        snapshot.write_text("TRE capacity / first\n")
+        self.assertTrue(ci.prior_cleanup_confirmed(previous))
+        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"):
+            self.assertFalse(ci.prior_cleanup_confirmed(previous))
+
+    def test_rerun_cannot_hide_an_earlier_unresolved_probe(self):
+        first = self.previous_probe("uksouth", 1)
+        second = self.previous_probe("uksouth", 2)
+        second.write_text('{"cleanup":"Verified absent"}')
+        (self.root / "active-capacity").write_text("TRE capacity / uksouth\n")
+        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"):
+            previous = self.root / "previous-capacity"
+            self.assertFalse(ci.prior_cleanup_confirmed(previous))
+            first.write_text('{"cleanup":"Unconfirmed"}')
+            self.assertFalse(ci.prior_cleanup_confirmed(previous))
+            first.write_text('{"cleanup":"Verified absent"}')
+            self.assertTrue(ci.prior_cleanup_confirmed(previous))
+            second.write_text('{"cleanup":"Unconfirmed"}')
+            self.assertFalse(ci.prior_cleanup_confirmed(previous))
+
+    def test_earlier_failed_probe_can_continue_only_after_verified_cleanup(self):
+        report = self.previous_probe("first", 1)
         with patch.dict(os.environ, MODE="deploy"), patch.object(ci, "inspect_region", return_value=True) as inspect:
             for prior in (None, "invalid", "{}", '{"cleanup":"Unconfirmed"}'):
                 with self.subTest(prior=prior):
@@ -183,6 +256,28 @@ class RegionWorkflowTests(unittest.TestCase):
         self.assertIn("Interrupted or incomplete", fallback)
         self.assertIn("Verified absent", fallback)
         self.assertNotIn("Not attempted", fallback)
+
+    def test_recovery_cannot_confirm_absence_until_group_creation_was_confirmed(self):
+        flow = ci.Workflow("uksouth")
+        flow.record(self.probe_id)
+        self.azure.get.return_value = None
+        for state in ("Unconfirmed", "Created"):
+            flow.results["azurerm_resource_group.probe"] = state
+            flow.publish("Allocation unconfirmed", False)
+            with (
+                patch.object(region_check.time, "sleep"),
+                patch.object(region_check.time, "monotonic", side_effect=[0, 0, 10, 20, 30, 1200]),
+            ):
+                if state == "Unconfirmed":
+                    with self.assertRaisesRegex(RuntimeError, "did not confirm deletion"):
+                        ci.main("recover")
+                    self.assertTrue(flow.marker.exists())
+                    self.assertEqual(json.loads(flow.summary.read_text())["cleanup"], "Unconfirmed")
+                else:
+                    ci.main("recover")
+                    self.assertFalse(flow.marker.exists())
+                    self.assertEqual(json.loads(flow.summary.read_text())["cleanup"], "Verified absent")
+        self.azure.request.assert_not_called()
 
     def test_recovery_recreates_missing_markdown_from_saved_results(self):
         flow = ci.Workflow("uksouth")

@@ -6,12 +6,39 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "region_check"))
+import ci  # noqa: E402
 import region_check as runner  # noqa: E402
+
+
+# Emulate Terraform and its provider without starting a real Azure deployment.
+HELPER = """
+import os, signal, sys, time
+from pathlib import Path
+
+root = Path(os.environ["RUNNER_TEMP"])
+def stop(*args):
+    (root / "interrupted").touch()
+    sys.exit(0)
+
+signal.signal(signal.SIGINT, stop)
+(root / "group").write_text(str(os.getpgrp()))
+if "-json" in sys.argv:
+    print('{"type":"diagnostic","diagnostic":{"severity":"error","detail":"private error"}}', flush=True)
+    if os.fork() == 0:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        (root / "provider").write_text(str(os.getpid()))
+        (root / "ready").touch()
+else:
+    (root / "ready").touch()
+time.sleep(10)
+"""
 
 
 class RegionCheckTests(unittest.TestCase):
@@ -47,11 +74,13 @@ class RegionCheckTests(unittest.TestCase):
             runner.main(["--subscription", "example", "--deploy"])
         self.assertEqual(error.exception.code, 2)
 
-    def test_known_policy_blocks_west_europe_even_with_sufficient_quota(self):
-        self.azure.get.return_value = {"value": [{"name": "sys.blockwesteurope", "properties": {}}]}
-        with patch.object(runner, "check_region", return_value=([], [])):
-            self.assertFalse(runner.inspect_region(self.azure, "westeurope", "Standard_B2s_v2", 3))
-        self.assertIn("sys.blockwesteurope", self.output.getvalue())
+    def test_policy_assignment_alone_only_warns_about_west_europe(self):
+        for properties in ({}, {"notScopes": [f"/subscriptions/{self.azure.subscription}"]}):
+            self.azure.get.return_value = {"value": [{"name": "sys.blockwesteurope", "properties": properties}]}
+            with patch.object(runner, "check_region", return_value=([], [])):
+                self.assertTrue(runner.inspect_region(self.azure, "westeurope", "Standard_B2s_v2", 3))
+        self.assertEqual(self.output.getvalue().count("Warning: sys.blockwesteurope"), 2)
+        self.assertNotIn("BLOCKED", self.output.getvalue())
 
     @staticmethod
     def fake_setup(command, *, cwd, **kwargs):
@@ -109,6 +138,79 @@ class RegionCheckTests(unittest.TestCase):
             self.azure.request.assert_called_once_with(self.route + runner.GROUP_API, method="DELETE")
             self.assertFalse(self.directory.exists())
 
+    def exercise_process_group(self, *, workflow):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        executable = root / "terraform"
+        executable.write_text(f"#!{sys.executable}\n" + HELPER)
+        executable.chmod(0o700)
+        wait = subprocess.Popen.wait
+
+        def bounded_wait(process, timeout=None):
+            if timeout == 1800:
+                deadline = time.monotonic() + 4
+                while not (root / "ready").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue((root / "ready").exists())
+                if not workflow:
+                    raise KeyboardInterrupt
+                timeout = 0.05
+            return wait(process, timeout)
+
+        def verify_stopped(*args, **kwargs):
+            self.assertTrue((root / "interrupted").exists())
+            try:
+                os.killpg(int((root / "group").read_text()), 0)
+            except ProcessLookupError:
+                return
+            # Containers without an init process can retain the dead provider until exit.
+            self.assertEqual(sys.platform, "linux")
+            provider = (root / "provider").read_text()
+            try:
+                self.assertEqual(Path(f"/proc/{provider}/stat").read_text().split()[2], "Z")
+            except FileNotFoundError:
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(int((root / "group").read_text()), 0)
+
+        self.azure.get.return_value = None
+        with (
+            patch.dict(
+                os.environ,
+                PATH=str(root),
+                RUNNER_TEMP=str(root),
+                GITHUB_RUN_ID="34",
+                GITHUB_RUN_ATTEMPT="1",
+                GITHUB_REPOSITORY_ID="12",
+                AZURE_CLIENT_ID="fake",
+                AZURE_SUBSCRIPTION_ID=self.azure.subscription,
+                CI_VM_SKU="Standard_B2s_v2",
+            ),
+            patch.object(runner.subprocess, "run", side_effect=self.fake_setup),
+            patch.object(subprocess.Popen, "wait", bounded_wait),
+            patch.object(runner, "cleanup", side_effect=verify_stopped) as cleanup,
+            patch.object(ci, "Azure", return_value=self.azure),
+            patch.object(ci, "inspect_region", return_value=True),
+        ):
+            if workflow:
+                flow = ci.Workflow("uksouth")
+                flow.run("deploy")
+                self.assertIn("private error", self.output.getvalue())
+                self.assertIn("TimeoutExpired", self.output.getvalue())
+                for report in flow.directory.iterdir():
+                    self.assertNotIn("private error", report.read_text())
+                self.assertEqual(json.loads(flow.summary.read_text())["cleanup"], "Verified absent")
+            else:
+                with self.assertRaises(KeyboardInterrupt):
+                    runner.deploy(self.azure, "uksouth", "Standard_B2s_v2", True)
+            cleanup.assert_called_once()
+
+    def test_interrupt_waits_for_graceful_shutdown_before_cleanup(self):
+        self.exercise_process_group(workflow=False)
+
+    def test_workflow_timeout_kills_surviving_provider_before_cleanup(self):
+        self.exercise_process_group(workflow=True)
+
     def test_existing_group_never_reused(self):
         with self.assertRaisesRegex(RuntimeError, "reuse"):
             self.run_probe([self.group])
@@ -118,8 +220,24 @@ class RegionCheckTests(unittest.TestCase):
     def test_late_create_and_temporary_delete_conflict(self):
         self.azure.request.side_effect = [runner.TransientError("409"), None]
         with self.assertRaisesRegex(RuntimeError, "partial"):
-            self.run_probe([None, None, self.group, self.group, None], RuntimeError("partial"))
+            self.run_probe([None] * 8 + [self.group, self.group, None], RuntimeError("partial"))
         self.assertEqual(self.azure.request.call_args_list, [call(self.route + runner.GROUP_API, method="DELETE")] * 2)
+
+    def test_interrupted_create_stays_unconfirmed_after_only_missing_reads(self):
+        with (
+            patch.object(runner.time, "monotonic", side_effect=[0, 0, 10, 20, 30, 1199, 1200]),
+            self.assertRaisesRegex(runner.CleanupError, "did not confirm"),
+        ):
+            self.run_probe([None] * 6, KeyboardInterrupt())
+        self.assertEqual(self.azure.get.call_count, 6)
+        self.azure.request.assert_not_called()
+
+    def test_confirmed_create_permits_repeated_absence_on_recovery(self):
+        self.azure.get.return_value = None
+        with patch.object(runner.time, "sleep"):
+            runner.cleanup(self.azure, self.probe_id, "uksouth", created=True)
+        self.assertEqual(self.azure.get.call_count, 4)
+        self.azure.request.assert_not_called()
 
     def test_retry_checks_ownership_again(self):
         self.azure.request.side_effect = runner.TransientError("429")

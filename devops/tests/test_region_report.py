@@ -74,13 +74,13 @@ class RegionReportTests(unittest.TestCase):
     def test_blockers_and_diagnostics_only_emit_known_reasons(self):
         report = Report("westeurope", True)
         report.preflight(
-            ["Warning: private warning"],
-            ["App Service P1v2 123/123 used", "Cosmos DB non-zonal access restricted", "Found sys.blockwesteurope"],
+            ["Warning: private warning", "Warning: sys.blockwesteurope private details"],
+            ["App Service P1v2 123/123 used", "Cosmos DB non-zonal access restricted"],
         )
         text = report.render("Blocked", "Not needed")
         self.assertIn("Quota insufficient", text)
         self.assertIn("Access restricted", text)
-        self.assertIn("regional policy", text)
+        self.assertIn("regional policy may apply", text)
         self.assertNotIn("123", text)
         self.assertNotIn("private", text)
         for detail, reason in (

@@ -34,10 +34,13 @@ gh workflow run vm_size_report.yml --repo "$repository" --ref "$branch" \
   -f mode=deploy -f region=uksouth
 ```
 
-The two capacity modes use the `CICD` environment's federated identity, subscription and
+The two capacity modes support Azure public cloud (`AzureCloud`) only. They use the `CICD` environment's federated identity, subscription and
 `RESOURCE_PROCESSOR_VMSS_SKU` setting. An unset variable uses the deployment workflow's fallback size.
-Use `ci-location` for the configured location or choose a specific region.
-Every region gets a separate job. The jobs run one at a time within a dispatch.
+Use `ci-location` for the configured location or choose a specific region. Both `UK South` and `uksouth` select UK South.
+
+Each region gets a separate job. By default, the jobs run one at a time within a dispatch.
+Select **parallel** or add `-f parallel=true` to check up to two regions at once.
+In `deploy` mode, two regions can incur charges at the same time. Jobs for the same region cannot overlap.
 
 The **TRE capacity results** summary lists regions that passed first. A green tick requires all ten resources,
 a confirmed VM instance and verified group deletion. A read-only check cannot earn a green tick.
@@ -47,11 +50,14 @@ in the Actions sidebar. The other regions continue, and the combined summary sti
 In read-only mode, a successful job means that no known blocker was found.
 
 Before each deployment job can allocate resources, it uploads a marker containing only the region code.
-If an earlier marker has no report or cleanup is unconfirmed, later jobs skip allocation.
-GitHub retains the markers and sanitised Markdown and JSON reports for seven days.
+The checker pairs markers and reports by region and attempt across all attempts of the same run.
+An unconfirmed cleanup or missing report stops further allocations. A running job in the current attempt
+can still be preparing its report. A second job can start alongside it when parallel checks are enabled.
+Jobs already running finish their own cleanup.
+The workflow requests 31 days of retention for markers and sanitised reports, subject to repository limits.
 The workflow keeps Terraform state, raw diagnostics and subscription details out of these public reports.
 
-If the runner survives an interruption, a final step retries outstanding cleanup using its private recovery record.
+If the runner survives an interruption, it signs in again and retries outstanding cleanup using its private recovery record.
 A lost runner or forced cancellation can still leave resources behind.
 In that case, look for the group with the `workflow_run` tag matching
 `<repository ID>-<run ID>-<run attempt>` and follow the ownership checks below.
@@ -82,7 +88,7 @@ python3 devops/region_check/region_check.py --subscription "$subscription" \
 
 The local command does not read GitHub variables.
 It checks the requested VM size, regional and family vCPU quotas, App Service `P1v2` headroom and non-zonal Cosmos DB access.
-It also flags the known `sys.blockwesteurope` assignment. Other policies, exemptions and service availability may affect deployment.
+The `sys.blockwesteurope` assignment triggers a warning. Check any exclusions or exemptions to establish whether it applies.
 
 An App Service regional total can disagree with the individual SKU limit. Treat a low total as a warning.
 A zone restriction can affect placement even though the probe requests no specific zone.
@@ -125,7 +131,9 @@ Use the runner for deployment. Running Terraform directly bypasses the cleanup c
 The runner uses a private temporary directory for state and deletes the SSH private key before applying.
 It checks the group ID, location, purpose and run ID before requesting [resource group deletion](https://learn.microsoft.com/en-us/rest/api/resources/resource-groups/delete?view=rest-resources-2021-04-01).
 This also covers partial deployments where Azure created a resource before Terraform recorded it.
-The runner allows 30 minutes for the apply and 20 minutes for deletion. Unconfirmed cleanup stops subsequent probes.
+The runner allows 30 minutes for the apply and 20 minutes for each cleanup attempt.
+If creation was interrupted, Azure can report the group missing while the request is still in progress.
+Without evidence of creation or deletion, the checker waits until the cleanup deadline and leaves cleanup unconfirmed.
 
 A forced termination or lost credentials can leave billable resources behind.
 If cleanup fails, inspect the exact subscription and group printed before the apply.

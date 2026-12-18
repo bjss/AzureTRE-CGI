@@ -100,8 +100,8 @@ def inspect_region(azure, region, vm_sku, plan_count, report=None):
         for policy in assignments["value"]:
             settings = policy["properties"]
             if policy["name"].lower() == "sys.blockwesteurope" and settings.get("enforcementMode") != "DoNotEnforce":
-                blockers.append(
-                    "Found sys.blockwesteurope policy assignment. Check exclusions before using West Europe."
+                observations.append(
+                    "Warning: sys.blockwesteurope policy assignment found. Check for exclusions and exemptions."
                 )
     if report is not None:
         report.preflight(observations, blockers)
@@ -130,7 +130,7 @@ def verify_owner(azure, group, probe_id, region, workflow_run):
         raise RuntimeError("Group identity, location or ownership tags do not match. Refusing deletion.")
 
 
-def cleanup(azure, probe_id, region, workflow_run=None):
+def cleanup(azure, probe_id, region, workflow_run=None, *, created=False):
     # Azure may finish a create after Terraform exits without recording it in state.
     route = f"resourceGroups/rg-capacity-{probe_id}{GROUP_API}"
     deleting = False
@@ -140,8 +140,9 @@ def cleanup(azure, probe_id, region, workflow_run=None):
         try:
             group = azure.get(route)
             if group is None:
+                # Repeated 404s alone cannot rule out a create still in flight.
                 missing += 1
-                if deleting or missing >= 4:
+                if deleting or (created and missing >= 4):
                     return
             elif not deleting:
                 missing = 0
@@ -160,6 +161,45 @@ def cleanup(azure, probe_id, region, workflow_run=None):
     raise RuntimeError("Azure did not confirm deletion within 20 minutes")
 
 
+def only_zombies(group):
+    # A container's PID 1 may not reap an orphaned provider. A zombie cannot execute.
+    found = False
+    if sys.platform == "linux":
+        for entry in Path("/proc").glob("[0-9]*"):
+            try:
+                if os.getpgid(int(entry.name)) != group:
+                    continue
+                fields = (entry / "stat").read_text(errors="replace").rsplit(")", 1)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if len(fields) != 2 or not fields[1].startswith(" Z "):
+                return False
+            found = True
+    return found
+
+
+def stop_apply(process):
+    # Let Terraform stop its providers gracefully before forcing any stragglers to exit.
+    try:
+        process.send_signal(signal.SIGINT)
+        process.wait(timeout=90)
+    except (KeyboardInterrupt, subprocess.TimeoutExpired):
+        pass
+
+    # A provider can outlive the CLI, even if the CLI handled SIGINT promptly.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=10)
+        for _ in range(100):
+            os.killpg(process.pid, 0)
+            if only_zombies(process.pid):
+                return
+            time.sleep(0.05)
+    except ProcessLookupError:
+        return
+    raise CleanupError("Could not confirm that all Terraform processes stopped")
+
+
 def apply(directory, env, output=None):
     # Keep Terraform and its provider together so Ctrl+C can stop both before cleanup.
     command = ["terraform", "apply", "-input=false", "-auto-approve", "-no-color", "-compact-warnings"]
@@ -170,11 +210,10 @@ def apply(directory, env, output=None):
             if process.wait(timeout=1800):
                 raise RuntimeError("Terraform apply failed. See the Azure error above.")
         except (KeyboardInterrupt, subprocess.TimeoutExpired):
-            process.send_signal(signal.SIGINT)
             try:
-                process.wait(timeout=90)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
+                stop_apply(process)
+            except (OSError, KeyboardInterrupt, subprocess.TimeoutExpired) as error:
+                raise CleanupError("Could not stop Terraform") from error
             raise
 
 
@@ -226,30 +265,46 @@ def deploy(azure, region, vm_sku, include_workspace, *, workflow=None):
             workflow.record(probe_id)
         else:
             print(f"  Starting billable probe in {azure.subscription} / {region} / {group}", flush=True)
+        applied = False
+        safe_to_delete = True
         try:
             if workflow is None:
                 apply(directory, env)
             else:
                 events = directory / "events.jsonl"
-                try:
-                    with events.open("wb") as output:
+                with events.open("w+b") as output:
+                    try:
                         apply(directory, env, output)
-                finally:
-                    workflow.read_events(events)
+                    finally:
+                        # The probe redirects stderr to a private log on the runner.
+                        output.seek(0)
+                        for line in output:
+                            sys.stderr.write(line.decode("utf-8", errors="replace"))
+                        workflow.read_events(events)
+            applied = True
             instances = azure.get(
                 f"resourceGroups/{group}/providers/Microsoft.Compute/virtualMachineScaleSets/"
                 f"vmss-{probe_id}/virtualMachines?api-version=2026-04-01"
             )["value"]
             if len(instances) != 1 or instances[0]["properties"].get("provisioningState") != "Succeeded":
                 raise RuntimeError("Azure did not confirm the VM scale set instance was provisioned")
+        except CleanupError as error:
+            safe_to_delete = False
+            raise CleanupError(f"Check {azure.subscription} / {group} for billable resources. {error}") from error
         finally:
-            try:
-                cleanup(azure, probe_id, region, variables.get("workflow_run"))
-                if workflow is not None:
-                    workflow.confirm_cleanup()
-                print(f"  Verified {group} is absent")
-            except (Exception, KeyboardInterrupt) as error:
-                raise CleanupError(f"Check {azure.subscription} / {group} for billable resources. {error}") from error
+            if safe_to_delete:
+                try:
+                    created = applied or (
+                        workflow is not None and workflow.results.get("azurerm_resource_group.probe") == "Created"
+                    )
+                    cleanup(azure, probe_id, region, variables.get("workflow_run"), created=created)
+                    if workflow is not None:
+                        workflow.confirm_cleanup()
+                    print(f"  Verified {group} is absent")
+                except (Exception, KeyboardInterrupt) as error:
+                    raise CleanupError(
+                        f"Check {azure.subscription} / {group} for billable resources. {error}"
+                    ) from error
 
 
 def main(argv=None):

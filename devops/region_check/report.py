@@ -5,6 +5,12 @@ from pathlib import Path
 
 
 EVENTS = {"apply_start": "Unconfirmed", "apply_complete": "Created", "apply_errored": "Failed"}
+FAILURE_NOTES = {
+    "Azure session failed": "Check the CICD identity and subscription.",
+    "Preflight failed": "Could not read Azure data. Check permissions and service availability.",
+    "Deployment setup failed": "Check Terraform initialisation, SSH key generation and resource group access.",
+}
+POLICY_ADVISORY = "A regional policy may apply. Check exclusions and exemptions."
 WORKSPACE = 'azurerm_service_plan.plan["workspace"]'
 RESOURCES = {
     'azurerm_service_plan.plan["api"]': ("API App Service plan", "web"),
@@ -53,6 +59,8 @@ class Report:
                 self.checks["compute"] = "SKU listed"
             elif "restricted in zones" in line:
                 self.notes.add("The VM size has zone restrictions.")
+            elif line.startswith("Warning: sys.blockwesteurope"):
+                self.notes.add(POLICY_ADVISORY)
             elif line.startswith("Warning:"):
                 self.notes.add("Some preflight information is unavailable or needs review.")
 
@@ -63,8 +71,6 @@ class Report:
                 self.checks["cosmos"] = "Access restricted"
             elif "vCPUs" in line:
                 self.checks["compute"] = "Quota insufficient"
-            elif "sys.blockwesteurope" in line:
-                self.notes.add("A regional policy blocks deployment.")
             elif any(text in line for text in ("not listed", "restricted in", "encryption at host")):
                 self.checks["compute"] = "SKU unavailable"
             else:

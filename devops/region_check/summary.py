@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import re
 
-from report import RESOURCES
+from report import FAILURE_NOTES, POLICY_ADVISORY, RESOURCES
 
 
 def describe(data):
@@ -18,17 +18,21 @@ def describe(data):
         return "⚠️", "Check cleanup", count, "Resources may still be billable"
     if outcome == "Previous cleanup unconfirmed":
         return "⚠️", "Paused for cleanup", "Skipped", "Check the earlier region before retrying"
+    if outcome in FAILURE_NOTES:
+        return "⚠️", outcome, "Skipped", FAILURE_NOTES[outcome]
     if outcome == "Allocated" and cleanup == "Verified absent" and created == expected and len(rows) == len(expected):
         return "✅", "Ready to try", count, "All tested resources allocated"
     if outcome == "No known blocker found. Allocation untested." and cleanup == "Not needed" and not created:
-        return "🟡", "Preflight only", "Untested", "Run deploy to confirm capacity"
+        reason = POLICY_ADVISORY if POLICY_ADVISORY in data["notes"] else "Run deploy to confirm capacity"
+        return "🟡", "Preflight only", "Untested", reason
     if outcome == "Blocked before deployment":
         reasons = []
         for name, check, _ in rows:
             if check in ("Quota insufficient", "Access restricted", "SKU unavailable"):
                 service = "P1v2" if "App Service" in name else "Cosmos DB" if "Cosmos DB" in name else "VM"
                 reasons.append(f"{service} {check.lower()}")
-        reasons.extend(note for note in data["notes"] if "policy" in note)
+        if POLICY_ADVISORY in data["notes"]:
+            reasons.append(POLICY_ADVISORY)
         return "⛔", "Blocked", "Skipped", " · ".join(dict.fromkeys(reasons)) or "Preflight blocked deployment"
     errors = [
         f"{name} · {status}"

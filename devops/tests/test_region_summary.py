@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "region_check"))
-from report import RESOURCES  # noqa: E402
+from report import POLICY_ADVISORY, RESOURCES  # noqa: E402
 from summary import build_summary  # noqa: E402
 
 
@@ -20,11 +20,11 @@ class RegionSummaryTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
 
-    def record(self, region, outcome="Allocated", cleanup="Verified absent", rows=None):
+    def record(self, region, outcome="Allocated", cleanup="Verified absent", rows=None, notes=()):
         if rows is None:
             creation = "Created" if outcome == "Allocated" else "Not attempted"
             rows = [[name, "Unknown" if check else "No check", creation] for name, check in RESOURCES.values()]
-        data = {"outcome": outcome, "cleanup": cleanup, "rows": rows, "notes": []}
+        data = {"outcome": outcome, "cleanup": cleanup, "rows": rows, "notes": notes}
         (self.directory / f"{region}.json").write_text(json.dumps(data))
         suffix = "ok" if outcome in ("Allocated", CHECKED) else "failed"
         (self.directory / f"{region}-{suffix}.md").write_text(f"### `{region}`\n\nDetails for {region}\n")
@@ -74,6 +74,14 @@ class RegionSummaryTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertNotIn("✅", markdown)
         self.assertIn("Cosmos DB access restricted", markdown)
+
+    def test_policy_advisory_does_not_fail_preflight(self):
+        self.record("westeurope", CHECKED, "Not needed", notes=[POLICY_ADVISORY])
+        markdown, passed = build_summary(["westeurope"], self.directory)
+        self.assertTrue(passed)
+        self.assertIn("Preflight only", markdown)
+        self.assertIn(POLICY_ADVISORY, markdown)
+        self.assertNotIn("Blocked", markdown)
 
     def test_conflicting_artifacts_cannot_override_failure(self):
         self.record("uksouth")
