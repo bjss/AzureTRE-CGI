@@ -28,6 +28,11 @@ on: # yamllint disable-line rule:truthy
         type: string
         required: false
         default: ""
+      location:
+        description: Azure deployment region override. Defaults to the GitHub environment's LOCATION.
+        type: string
+        required: false
+        default: ""
       e2eTestsCustomSelector:
         description: The pytest marker selector for the e2e tests to be run
         type: string
@@ -204,6 +209,8 @@ jobs:
 
       - name: Check required values
         id: check_required_values
+        env:
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
         # since this is a resuable workflow, required=true secrets will always have a value but it can be empty.
         run: |
           if [ "${{ secrets.AAD_TENANT_ID }}" == '' ]; then
@@ -265,8 +272,8 @@ jobs:
             echo "Missing input: DEVCONTAINER_TAG" && exit 1
           fi
 
-          if [ "${{ vars.LOCATION }}" == '' ]; then
-            echo "Missing variable: LOCATION" && exit 1
+          if [ -z "$LOCATION" ]; then
+            echo "Set the deployment location input or the GitHub environment LOCATION variable." && exit 1
           fi
 
           if [ "${{ secrets.CI_CACHE_ACR_NAME }}" == '' ]; then
@@ -345,7 +352,7 @@ jobs:
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           AZURE_ENVIRONMENT: ${{ vars.AZURE_ENVIRONMENT }}
           TRE_ID: ${{ secrets.TRE_ID }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           ACR_NAME: ${{ secrets.ACR_NAME }}
           TERRAFORM_STATE_CONTAINER_NAME: ${{ vars.TERRAFORM_STATE_CONTAINER_NAME }}
           MGMT_RESOURCE_GROUP_NAME: ${{ secrets.MGMT_RESOURCE_GROUP_NAME }}
@@ -464,7 +471,7 @@ jobs:
           API_CLIENT_ID: "${{ secrets.API_CLIENT_ID }}"
           AAD_TENANT_ID: "${{ secrets.AAD_TENANT_ID }}"
           TRE_ID: ${{ secrets.TRE_ID }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           ACR_NAME: ${{ secrets.ACR_NAME }}
           TERRAFORM_STATE_CONTAINER_NAME: ${{ vars.TERRAFORM_STATE_CONTAINER_NAME }}
           MGMT_RESOURCE_GROUP_NAME: ${{ secrets.MGMT_RESOURCE_GROUP_NAME }}
@@ -505,7 +512,7 @@ jobs:
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           AZURE_ENVIRONMENT: ${{ vars.AZURE_ENVIRONMENT }}
           TRE_ID: ${{ secrets.TRE_ID }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
 
   publish_bundles:
     name: Publish Bundles
@@ -685,7 +692,7 @@ jobs:
           TEST_ACCOUNT_CLIENT_ID: "${{ secrets.TEST_ACCOUNT_CLIENT_ID }}"
           TEST_ACCOUNT_CLIENT_SECRET: "${{ secrets.TEST_ACCOUNT_CLIENT_SECRET }}"
           TRE_ID: ${{ secrets.TRE_ID }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           BUNDLE_TYPE: ${{ matrix.BUNDLE_TYPE }}
 
   register_bundles:
@@ -754,7 +761,7 @@ jobs:
           TEST_ACCOUNT_CLIENT_ID: "${{ secrets.TEST_ACCOUNT_CLIENT_ID }}"
           TEST_ACCOUNT_CLIENT_SECRET: "${{ secrets.TEST_ACCOUNT_CLIENT_SECRET }}"
           TRE_ID: ${{ secrets.TRE_ID }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           BUNDLE_TYPE: ${{ matrix.BUNDLE_TYPE }}
 
   register_user_resource_bundles:
@@ -810,7 +817,7 @@ jobs:
           TEST_ACCOUNT_CLIENT_ID: "${{ secrets.TEST_ACCOUNT_CLIENT_ID }}"
           TEST_ACCOUNT_CLIENT_SECRET: "${{ secrets.TEST_ACCOUNT_CLIENT_SECRET }}"
           TRE_ID: ${{ secrets.TRE_ID }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           BUNDLE_TYPE: ${{ matrix.BUNDLE_TYPE }}
           WORKSPACE_SERVICE_NAME: ${{ matrix.WORKSPACE_SERVICE_NAME }}
 
@@ -844,7 +851,7 @@ jobs:
           TEST_ACCOUNT_CLIENT_ID: "${{ secrets.TEST_ACCOUNT_CLIENT_ID }}"
           TEST_ACCOUNT_CLIENT_SECRET: "${{ secrets.TEST_ACCOUNT_CLIENT_SECRET }}"
           TRE_ID: ${{ secrets.TRE_ID }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
 
       - name: State Store Migrations
         uses: ./.github/actions/devcontainer_run_command
@@ -862,7 +869,7 @@ jobs:
           TEST_ACCOUNT_CLIENT_ID: "${{ secrets.TEST_ACCOUNT_CLIENT_ID }}"
           TEST_ACCOUNT_CLIENT_SECRET: "${{ secrets.TEST_ACCOUNT_CLIENT_SECRET }}"
           TRE_ID: ${{ secrets.TRE_ID }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           TERRAFORM_STATE_CONTAINER_NAME: ${{ vars.TERRAFORM_STATE_CONTAINER_NAME }}
           MGMT_RESOURCE_GROUP_NAME: ${{ secrets.MGMT_RESOURCE_GROUP_NAME }}
           MGMT_STORAGE_ACCOUNT_NAME: ${{ secrets.MGMT_STORAGE_ACCOUNT_NAME }}
@@ -893,7 +900,7 @@ jobs:
           API_CLIENT_ID: "${{ secrets.API_CLIENT_ID }}"
           AAD_TENANT_ID: "${{ secrets.AAD_TENANT_ID }}"
           TRE_ID: ${{ secrets.TRE_ID }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           TERRAFORM_STATE_CONTAINER_NAME: ${{ vars.TERRAFORM_STATE_CONTAINER_NAME }}
           MGMT_RESOURCE_GROUP_NAME: ${{ secrets.MGMT_RESOURCE_GROUP_NAME }}
           MGMT_STORAGE_ACCOUNT_NAME: ${{ secrets.MGMT_STORAGE_ACCOUNT_NAME }}
@@ -935,7 +942,7 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           AZURE_ENVIRONMENT: ${{ vars.AZURE_ENVIRONMENT }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           API_CLIENT_ID: "${{ secrets.API_CLIENT_ID }}"
           AAD_TENANT_ID: "${{ secrets.AAD_TENANT_ID }}"
           TEST_APP_ID: "${{ secrets.TEST_APP_ID }}"
@@ -1033,7 +1040,7 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           AZURE_ENVIRONMENT: ${{ vars.AZURE_ENVIRONMENT }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           API_CLIENT_ID: "${{ secrets.API_CLIENT_ID }}"
           AAD_TENANT_ID: "${{ secrets.AAD_TENANT_ID }}"
           TEST_APP_ID: "${{ secrets.TEST_APP_ID }}"
@@ -1111,7 +1118,7 @@ jobs:
           TEST_ACCEPT_NEXUS_EULA: ${{ inputs.acceptNexusEula }}
           TEST_BUNDLE_CI_REF: ${{ inputs.ciGitRef }}
           TRE_ID: ${{ secrets.TRE_ID }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           AZURE_ENVIRONMENT: ${{ vars.AZURE_ENVIRONMENT || 'AzureCloud' }}
         run: python3 e2e_tests/run_bundle.py --prepare
 
@@ -1133,7 +1140,7 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           AZURE_ENVIRONMENT: ${{ vars.AZURE_ENVIRONMENT }}
-          LOCATION: ${{ vars.LOCATION }}
+          LOCATION: ${{ inputs.location || vars.LOCATION }}
           API_CLIENT_ID: "${{ secrets.API_CLIENT_ID }}"
           AAD_TENANT_ID: "${{ secrets.AAD_TENANT_ID }}"
           TEST_APP_ID: "${{ secrets.TEST_APP_ID }}"
