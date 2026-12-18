@@ -1,0 +1,137 @@
+"""Exercise the manual workflow without logging in or allocating resources."""
+
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "region_check"))
+import ci  # noqa: E402
+import region_check  # noqa: E402
+
+
+class RegionWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.azure = Mock(subscription="11111111-2222-3333-4444-555555555555", tenant="mock-tenant")
+        self.probe_id = "0123456789abcdef"
+        self.route = f"resourceGroups/rg-capacity-{self.probe_id}"
+        self.group = {
+            "id": f"/subscriptions/{self.azure.subscription}/{self.route}",
+            "location": "UK South",
+            "tags": {"probe_id": self.probe_id, "purpose": "azuretre-capacity-check", "workflow_run": "12-34-1"},
+        }
+        env = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "CI_VM_SKU": "Standard_B2s_v2",
+            "GITHUB_REPOSITORY_ID": "12",
+            "GITHUB_RUN_ID": "34",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_OUTPUT": str(self.root / "output"),
+            "RUNNER_TEMP": temporary.name,
+            "AZURE_CLIENT_ID": "mock-client",
+            "AZURE_SUBSCRIPTION_ID": self.azure.subscription,
+            "MODE": "check",
+            "REGION": "uksouth",
+        }
+        for item in (
+            patch.dict(os.environ, env),
+            patch.object(ci, "Azure", return_value=self.azure),
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def test_region_dispatch(self):
+        with patch.dict(os.environ, REGION="ci-location", CI_LOCATION="UKSouth", MORE_REGIONS="northeurope, uksouth"):
+            ci.main("regions")
+        self.assertEqual((self.root / "output").read_text().strip(), 'regions=["uksouth", "northeurope"]')
+        for value in ("", "../secret", "uksouth\nnew=value", "uksouth;echo"):
+            with self.assertRaises(ValueError):
+                ci.regions("none", value, "")
+
+    def test_non_manual_and_unknown_mode_refused(self):
+        for env in ({"GITHUB_EVENT_NAME": "push"}, {"GITHUB_EVENT_NAME": "pull_request"}, {"MODE": "invalid"}):
+            with patch.dict(os.environ, env), self.assertRaises((ValueError, RuntimeError)):
+                ci.main("probe")
+        self.azure.get.assert_not_called()
+
+    def test_check_and_blocked_deployment_never_allocate(self):
+        with patch.object(ci, "deploy") as deploy, patch.object(ci, "inspect_region", side_effect=[True, False]):
+            ci.main("probe")
+            self.assertIn("Allocation untested", (self.root / "capacity-summary/uksouth-ok.md").read_text())
+            with patch.dict(os.environ, MODE="deploy", REGION="northeurope"):
+                ci.main("probe")
+            self.assertIn(
+                "Blocked before deployment", (self.root / "capacity-summary/northeurope-failed.md").read_text()
+            )
+            deploy.assert_not_called()
+
+    def test_workflow_deploys_with_oidc_and_reports_verified_cleanup(self):
+        def setup(command, *, cwd, **kwargs):
+            if command[0] == "ssh-keygen":
+                (cwd / "key").touch()
+                (cwd / "key.pub").write_text("public")
+
+        def apply(directory, env, output):
+            self.assertEqual(env["ARM_USE_OIDC"], "true")
+            self.assertEqual(env["ARM_USE_CLI"], "false")
+            self.assertEqual(env["ARM_CLIENT_ID"], "mock-client")
+            self.assertEqual(env["ARM_SUBSCRIPTION_ID"], self.azure.subscription)
+            self.assertNotIn("ARM_CLIENT_SECRET", env)
+            variables = json.loads((directory / "terraform.tfvars.json").read_text())
+            self.assertEqual(variables["workflow_run"], "12-34-1")
+            self.assertEqual(variables["vm_sku"], "Standard_B2s_v2")
+            self.assertEqual(ci.Workflow("uksouth").marker.read_text(), self.probe_id)
+            event = {"type": "apply_complete", "hook": {"resource": {"addr": "azurerm_servicebus_namespace.probe"}}}
+            output.write((json.dumps(event) + "\n").encode())
+            output.flush()
+
+        instances = {"value": [{"properties": {"provisioningState": "Succeeded"}}]}
+        self.azure.get.side_effect = [None, instances, self.group, None]
+        with (
+            patch.dict(os.environ, MODE="deploy", ARM_CLIENT_SECRET="inherited"),
+            patch.object(ci, "inspect_region", return_value=True),
+            patch.object(region_check.secrets, "token_hex", return_value=self.probe_id),
+            patch.object(region_check.subprocess, "run", side_effect=setup),
+            patch.object(region_check, "apply", side_effect=apply),
+            patch.object(region_check.time, "sleep"),
+        ):
+            ci.main("probe")
+            ci.main("recover")
+        self.azure.request.assert_called_once_with(self.route + region_check.GROUP_API, method="DELETE")
+        report = (self.root / "capacity-summary/uksouth-ok.md").read_text()
+        self.assertIn("Allocated", report)
+        self.assertIn("Verified absent", report)
+        self.assertIn("Premium Service Bus | No check | Created", report)
+        self.assertNotIn(self.probe_id, report)
+        self.assertFalse(ci.Workflow("uksouth").marker.exists())
+
+    def test_fallback_rechecks_ownership_and_deletes_only_this_run(self):
+        flow = ci.Workflow("uksouth")
+        flow.record(self.probe_id)
+        other = {**self.group, "tags": {**self.group["tags"], "workflow_run": "12-34-2"}}
+        self.azure.get.side_effect = [other, self.group, None]
+        with self.assertRaisesRegex(RuntimeError, "Refusing deletion"):
+            ci.main("recover")
+        self.azure.request.assert_not_called()
+        self.assertTrue(flow.marker.exists())
+        with patch.object(region_check.time, "sleep"):
+            ci.main("recover")
+        self.assertFalse(flow.marker.exists())
+        self.azure.request.assert_called_once_with(self.route + region_check.GROUP_API, method="DELETE")
+
+    def test_fallback_waits_for_an_existing_delete(self):
+        flow = ci.Workflow("uksouth")
+        flow.record(self.probe_id)
+        self.azure.get.side_effect = [{**self.group, "properties": {"provisioningState": "Deleting"}}, None]
+        with patch.object(region_check.time, "sleep"):
+            ci.main("recover")
+        self.azure.request.assert_not_called()
+        self.assertFalse(flow.marker.exists())

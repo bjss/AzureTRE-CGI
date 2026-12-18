@@ -1,0 +1,143 @@
+# Check Azure TRE regional capacity
+
+Use this manual check before starting a full TRE deployment. The default mode reads Azure Resource Manager data.
+Only the explicit `deploy` workflow mode or the local `--deploy` option creates resources.
+A successful probe shows what Azure allocated to this subscription at that time.
+It does not reserve capacity for a later deployment.
+
+## Run manually in GitHub Actions
+
+The [VM Size Availability workflow](../../.github/workflows/vm_size_report.yml)
+runs only on manual dispatch. Its existing `report` mode remains the default.
+Select the branch containing this change and the required mode.
+If the web form shows only the inputs on the default branch, use the GitHub CLI with the branch name.
+
+| Mode | Behaviour |
+| --- | --- |
+| `report` | Run the original VM catalogue report. |
+| `check` | Validate Terraform, run the offline tests and check subscription access, SKUs and quotas. |
+| `deploy` | Run the same checks, allocate the ten test resources in each eligible region and verify deletion. Charges apply. |
+
+Set the repository and ref to the branch containing the workflow. Check multiple regions without creating resources.
+
+```sh
+repository='<owner>/<repository>'
+branch='<branch name>'
+gh workflow run vm_size_report.yml --repo "$repository" --ref "$branch" \
+  -f mode=check -f region=uksouth -f more_regions=swedencentral,switzerlandnorth
+```
+
+**The following command creates billable resources in UK South.**
+
+```sh
+gh workflow run vm_size_report.yml --repo "$repository" --ref "$branch" \
+  -f mode=deploy -f region=uksouth
+```
+
+The two capacity modes use the `CICD` environment's federated identity, subscription and
+`RESOURCE_PROCESSOR_VMSS_SKU` setting. An unset variable uses the deployment workflow's fallback size.
+Use `ci-location` for the configured location or choose a specific region.
+Every region gets a separate job. The jobs run one at a time within a dispatch.
+
+Read the **TRE regional capacity results** summary for the preflight, resource allocation and cleanup results.
+The workflow collects the remaining regions after ordinary allocation errors, then fails if any region failed or was blocked.
+An unconfirmed deletion stops the remaining jobs. Only sanitised Markdown reports are uploaded, for seven days.
+The workflow keeps Terraform state, raw diagnostics and subscription details out of these public reports.
+
+If the runner survives an interruption, a final step retries outstanding cleanup using its private recovery record.
+A lost runner or forced cancellation can still leave resources behind.
+In that case, look for the group with the `workflow_run` tag matching
+`<repository ID>-<run ID>-<run attempt>` and follow the ownership checks below.
+For a fresh multi-region report, rerun all jobs together.
+
+## Check a subscription
+
+Use Python 3.9 or later and a current Azure CLI signed into Azure public cloud.
+Run the commands from the repository root. Replace the subscription placeholder with its name or ID.
+
+```sh
+subscription='<subscription name or ID>'
+python3 devops/region_check/region_check.py --subscription "$subscription" --check
+```
+
+The default list covers Switzerland North, Sweden Central, UK South, France Central, Germany West Central,
+Poland Central, North Europe and West Europe. Select a subset or other regions with `--region`.
+
+```sh
+python3 devops/region_check/region_check.py --subscription "$subscription" \
+  --vm-sku Standard_B2s_v2 --region uksouth swedencentral francecentral
+```
+
+| Option | Effect |
+| --- | --- |
+| `--vm-sku SIZE` | Match the CI variable `RESOURCE_PROCESSOR_VMSS_SKU`. The local default is `Standard_B2as_v2`. |
+| `--core-only` | Test the two core App Service plans. The default includes a third plan for a base workspace. |
+
+The local command does not read GitHub variables.
+It checks the requested VM size, regional and family vCPU quotas, App Service `P1v2` headroom and non-zonal Cosmos DB access.
+It also flags the known `sys.blockwesteurope` assignment. Other policies, exemptions and service availability may affect deployment.
+
+An App Service regional total can disagree with the individual SKU limit. Treat a low total as a warning.
+A zone restriction can affect placement even though the probe requests no specific zone.
+Missing quota data appears as a warning. A failed API request or known blocker skips deployment in that region.
+
+## Test a real allocation
+
+**This creates billable resources.** Use a development subscription where you can create and delete resource groups
+and the resources below. The required resource providers must already be registered.
+Use Terraform 1.14.3, as in CI, and OpenSSH `ssh-keygen` on Linux or macOS.
+
+```sh
+python3 devops/region_check/region_check.py --subscription "$subscription" \
+  --vm-sku Standard_B2s_v2 --region uksouth --deploy
+```
+
+The runner checks each named region in sequence. It creates a fresh, isolated group for each eligible region.
+[The Terraform file](terraform/main.tf) requests these resources together.
+
+| Service | Allocation |
+| --- | --- |
+| App Service | Separate Linux `P1v2` plans for the API, Airlock and optionally a workspace, with one worker each |
+| Cosmos DB | Two non-zonal serverless accounts, one for NoSQL and one for MongoDB 4.2, with public access disabled |
+| Service Bus | One Premium namespace with one messaging unit and public access disabled |
+| Compute | One Ubuntu VM scale set instance with host encryption, secure boot and vTPM |
+| Networking | One isolated virtual network and subnet with inbound and outbound traffic denied and no public IP |
+
+All plans share the temporary group. A real workspace uses its own group.
+The probe omits application code, workspace VMs, Firewall, Application Gateway and private endpoints.
+It does not test the full TRE network, workload or end-to-end deployment.
+
+## Interpret the result and check cleanup
+
+The runner reports `ALLOCATED` only after Terraform succeeds, Azure confirms a provisioned VM instance
+and the resource group disappears. A deployment error can also indicate a policy, permission or configuration problem.
+Use the first Azure error in Terraform's output to identify the service and cause.
+The command returns a non-zero exit status if any region is blocked, fails or has unconfirmed cleanup.
+
+Use the runner for deployment. Running Terraform directly bypasses the cleanup checks.
+The runner uses a private temporary directory for state and deletes the SSH private key before applying.
+It checks the group ID, location, purpose and run ID before requesting [resource group deletion](https://learn.microsoft.com/en-us/rest/api/resources/resource-groups/delete?view=rest-resources-2021-04-01).
+This also covers partial deployments where Azure created a resource before Terraform recorded it.
+The runner allows 30 minutes for the apply and 20 minutes for deletion. Unconfirmed cleanup stops subsequent probes.
+
+A forced termination or lost credentials can leave billable resources behind.
+If cleanup fails, inspect the exact subscription and group printed before the apply.
+
+```sh
+az group show --subscription "$subscription" --name 'rg-capacity-<run ID>' \
+  --query '{id:id, location:location, tags:tags}'
+```
+
+Before removing any leftover group, confirm the location and subscription, `purpose=azuretre-capacity-check`,
+the matching `probe_id` and the contents of the group. Never delete groups by prefix.
+
+## Run the offline tests
+
+```sh
+python3 -m unittest discover -s devops/tests -p 'test_region*.py'
+terraform -chdir=devops/region_check/terraform init -backend=false -lockfile=readonly
+terraform -chdir=devops/region_check/terraform validate
+terraform -chdir=devops/region_check/terraform test
+```
+
+Initialisation downloads the pinned provider if needed. The tests use mocks and require no Azure login.
