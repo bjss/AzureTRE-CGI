@@ -15,6 +15,7 @@ ENHANCEMENTS:
   (`tre-shared-service-admin-vm` 0.5.8, `tre-shared-service-sonatype-nexus` 3.11.6) ([#5289](https://github.com/microsoft/AzureTRE/issues/5289))
 
 BUG FIXES:
+* Update `cross-spawn` from 7.0.6 to 7.1.2 in the UI lint tooling and GitHub workflow tests. (`ui` 0.10.5, GitHub scripts 1.1.6) ([#110](https://github.com/bjss/AzureTRE-CGI/issues/110))
 * Refresh the Alpine trust stores in Guacamole and both Gitea images. Upgrade oauth2-proxy to 7.15.6 and Gitea to 28.4.0. Gitea Actions is disabled by default. New Gitea databases use `utf8mb4` with `utf8mb4_bin`, and the repository migration helper requests scoped tokens.
   Both Gitea web apps allow up to 30 minutes for startup, including database migrations.
   (`tre-service-guacamole` 0.14.9, `tre-shared-service-gitea` 2.0.0, `tre-workspace-service-gitea` 3.0.0) ([#5339](https://redirect.github.com/microsoft/AzureTRE/pull/5339))
