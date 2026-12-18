@@ -163,8 +163,8 @@ jobs:
       group: tre-capacity-${{ matrix.region }}
       cancel-in-progress: false
     strategy:
-      # An ordinary allocation failure is reported at the end. A cleanup failure stops the matrix.
-      fail-fast: true
+      # Each job publishes its own outcome. Later jobs check previous cleanup before allocating.
+      fail-fast: false
       max-parallel: 1
       matrix:
         region: ${{ fromJSON(needs.prepare.outputs.regions) }}
@@ -175,6 +175,13 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           persist-credentials: false
+      - name: Read earlier cleanup results from this attempt
+        if: inputs.mode == 'deploy'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: capacity-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/previous-capacity
       - uses: hashicorp/setup-terraform@5e8dbf3c6d9deaf4193ca7a8fb23f2ac83bb6c85 # v4.0.0
         if: inputs.mode == 'deploy'
         with:
@@ -187,6 +194,17 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Prepare a marker before the probe can allocate resources
+        if: inputs.mode == 'deploy'
+        run: printf '%s\n' "$REGION" > "$RUNNER_TEMP/$REGION.started"
+      - name: Record the probe even if the runner is lost before reporting
+        if: inputs.mode == 'deploy'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: capacity-started-${{ matrix.region }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ matrix.region }}.started
+          if-no-files-found: error
+          retention-days: 7
       - name: Check the region and run the requested probe
         timeout-minutes: 58
         env:
@@ -216,6 +234,9 @@ jobs:
             ${{ runner.temp }}/capacity-summary/*.json
           if-no-files-found: error
           retention-days: 7
+      - name: Set the regional job result after uploading the report
+        if: always() && steps.login.outcome == 'success'
+        run: python3 devops/region_check/ci.py verdict
 
   summary:
     name: TRE regional capacity results

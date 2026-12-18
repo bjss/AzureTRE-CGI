@@ -16,6 +16,8 @@ def describe(data):
     count = f"{len(created)}/{len(expected)}"
     if cleanup == "Unconfirmed":
         return "⚠️", "Check cleanup", count, "Resources may still be billable"
+    if outcome == "Previous cleanup unconfirmed":
+        return "⚠️", "Paused for cleanup", "Skipped", "Check the earlier region before retrying"
     if outcome == "Allocated" and cleanup == "Verified absent" and created == expected and len(rows) == len(expected):
         return "✅", "Ready to try", count, "All tested resources allocated"
     if outcome == "No known blocker found. Allocation untested." and cleanup == "Not needed" and not created:

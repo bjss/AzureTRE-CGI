@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "region_check"))
 import ci  # noqa: E402
 import region_check  # noqa: E402
+from report import RESOURCES  # noqa: E402
 
 
 class RegionWorkflowTests(unittest.TestCase):
@@ -65,13 +66,52 @@ class RegionWorkflowTests(unittest.TestCase):
     def test_check_and_blocked_deployment_never_allocate(self):
         with patch.object(ci, "deploy") as deploy, patch.object(ci, "inspect_region", side_effect=[True, False]):
             ci.main("probe")
+            ci.main("verdict")
             self.assertIn("Allocation untested", (self.root / "capacity-summary/uksouth-ok.md").read_text())
             with patch.dict(os.environ, MODE="deploy", REGION="northeurope"):
                 ci.main("probe")
+                with self.assertRaises(SystemExit) as failed:
+                    ci.main("verdict")
+                self.assertEqual(failed.exception.code, 1)
             self.assertIn(
                 "Blocked before deployment", (self.root / "capacity-summary/northeurope-failed.md").read_text()
             )
             deploy.assert_not_called()
+
+    def test_earlier_failed_probe_can_continue_only_after_verified_cleanup(self):
+        previous = self.root / "previous-capacity"
+        previous.mkdir()
+        (previous / "first.started").write_text("first")
+        report = previous / "first.json"
+        with patch.dict(os.environ, MODE="deploy"), patch.object(ci, "inspect_region", return_value=True) as inspect:
+            for prior in (None, "invalid", "{}", '{"cleanup":"Unconfirmed"}'):
+                with self.subTest(prior=prior):
+                    if prior is not None:
+                        report.write_text(prior)
+                    ci.main("probe")
+                    inspect.assert_not_called()
+                    with self.assertRaises(SystemExit):
+                        ci.main("verdict")
+                    self.assertIn(
+                        "Previous cleanup unconfirmed", (self.root / "capacity-summary/uksouth-failed.md").read_text()
+                    )
+            with patch.object(ci, "deploy") as deploy:
+                for cleanup in ("Not needed", "Verified absent"):
+                    with patch.dict(os.environ, REGION="next" if cleanup == "Not needed" else "last"):
+                        report.write_text(json.dumps({"outcome": "Allocation unconfirmed", "cleanup": cleanup}))
+                        ci.main("probe")
+                self.assertEqual(deploy.call_count, 2)
+
+    def test_verdict_requires_complete_results_even_when_apply_succeeded(self):
+        flow = ci.Workflow("uksouth")
+        flow.cleanup_status = "Verified absent"
+        flow.results["azurerm_servicebus_namespace.probe"] = "Created"
+        flow.publish("Allocated", True)
+        with self.assertRaises(SystemExit):
+            ci.main("verdict")
+        flow.results = dict.fromkeys(RESOURCES, "Created")
+        flow.publish("Allocated", True)
+        ci.main("verdict")
 
     def test_workflow_deploys_with_oidc_and_reports_verified_cleanup(self):
         def setup(command, *, cwd, **kwargs):

@@ -10,6 +10,7 @@ import sys
 
 from region_check import Azure, CleanupError, cleanup, deploy, inspect_region, interrupt
 from report import Report
+from summary import build_summary
 
 
 def regions(first, more, location):
@@ -22,6 +23,19 @@ def regions(first, more, location):
     if not codes or not all(re.fullmatch("[a-z][a-z0-9]{1,39}", code) for code in codes):
         raise ValueError("Select a region or enter Azure region codes separated by commas")
     return codes
+
+
+def prior_cleanup_confirmed(directory):
+    # A previous runner may have disappeared without uploading a result. The start marker
+    # is saved before allocation, and max-parallel: 1 prevents overlapping probes.
+    for marker in directory.glob("*.started"):
+        try:
+            prior = json.loads(marker.with_suffix(".json").read_text())
+            if prior["cleanup"] not in ("Not needed", "Verified absent"):
+                return False
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+    return True
 
 
 class Workflow(Report):
@@ -87,6 +101,9 @@ class Workflow(Report):
         outcome = "Preflight failed"
         success = False
         try:
+            if mode == "deploy" and not prior_cleanup_confirmed(Path(os.environ["RUNNER_TEMP"]) / "previous-capacity"):
+                outcome = "Previous cleanup unconfirmed"
+                return
             azure = Azure(os.environ["AZURE_SUBSCRIPTION_ID"])
             sku = os.environ["CI_VM_SKU"]
             if not inspect_region(azure, self.region, sku, 3, self):
@@ -103,7 +120,7 @@ class Workflow(Report):
             # Let the recovery step retry. Never start another region on uncertain cleanup.
             raise
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError):
-            # Collect every region's results before the summary job sets the final status.
+            # Publish the failure before the regional verdict step sets the job status.
             if self.cleanup_status == "Unconfirmed":
                 raise
         finally:
@@ -126,6 +143,11 @@ def main(command):
         workflow.recover()
     elif command == "probe":
         workflow.run(os.environ["MODE"])
+    elif command == "verdict":
+        markdown, passed = build_summary([region], workflow.directory)
+        print(markdown)
+        if not passed:
+            raise SystemExit(1)
     else:
         raise ValueError("Unknown operation")
 
