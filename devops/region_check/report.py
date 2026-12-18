@@ -104,6 +104,12 @@ class Report:
                     if address in RESOURCES and self.results.get(address) in (None, "Unconfirmed"):
                         self.results[address] = EVENTS[kind]
 
+    def rows(self):
+        for address, (name, category) in RESOURCES.items():
+            if address == WORKSPACE and not self.include_workspace:
+                continue
+            yield name, self.checks.get(category, "Unknown"), self.results.get(address, self.missing)
+
     def render(self, result, cleanup):
         """Use a validated region code and fixed outcome labels supplied by the runner."""
         lines = [
@@ -114,11 +120,7 @@ class Report:
             "| Resource | Preflight | Terraform creation |",
             "| --- | --- | --- |",
         ]
-        for address, (name, category) in RESOURCES.items():
-            if address == WORKSPACE and not self.include_workspace:
-                continue
-            check = self.checks.get(category, "Unknown")
-            creation = self.results.get(address, self.missing)
+        for name, check, creation in self.rows():
             lines.append(f"| {name} | {check} | {creation} |")
         if self.notes:
             lines.append("")

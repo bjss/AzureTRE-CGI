@@ -39,9 +39,11 @@ The two capacity modes use the `CICD` environment's federated identity, subscrip
 Use `ci-location` for the configured location or choose a specific region.
 Every region gets a separate job. The jobs run one at a time within a dispatch.
 
-Read the **TRE regional capacity results** summary for the preflight, resource allocation and cleanup results.
+The **TRE capacity results** summary lists regions that passed first. A green tick requires all ten resources,
+a confirmed VM instance and verified group deletion. A read-only check cannot earn a green tick.
+Expand a region for the individual resources, preflight checks and any allocation errors.
 The workflow collects the remaining regions after ordinary allocation errors, then fails if any region failed or was blocked.
-An unconfirmed deletion stops the remaining jobs. Only sanitised Markdown reports are uploaded, for seven days.
+An unconfirmed deletion stops the remaining jobs. Only sanitised Markdown and JSON reports are uploaded, for seven days.
 The workflow keeps Terraform state, raw diagnostics and subscription details out of these public reports.
 
 If the runner survives an interruption, a final step retries outstanding cleanup using its private recovery record.

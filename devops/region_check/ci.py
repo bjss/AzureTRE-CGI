@@ -59,6 +59,13 @@ class Workflow(Report):
         directory = Path(os.environ["RUNNER_TEMP"]) / "capacity-summary"
         directory.mkdir(exist_ok=True)
         (directory / f"{self.region}-{suffix}.md").write_text(self.render(outcome, self.cleanup_status))
+        data = {
+            "outcome": outcome,
+            "cleanup": self.cleanup_status,
+            "rows": list(self.rows()),
+            "notes": sorted(self.notes),
+        }
+        (directory / f"{self.region}.json").write_text(json.dumps(data))
 
     def run(self, mode):
         if mode not in ("check", "deploy"):

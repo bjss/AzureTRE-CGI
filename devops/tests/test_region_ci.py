@@ -111,6 +111,10 @@ class RegionWorkflowTests(unittest.TestCase):
         self.assertIn("Verified absent", report)
         self.assertIn("Premium Service Bus | No check | Created", report)
         self.assertNotIn(self.probe_id, report)
+        summary = (self.root / "capacity-summary/uksouth.json").read_text()
+        self.assertNotIn(self.probe_id, summary)
+        self.assertNotIn(self.azure.subscription, summary)
+        self.assertIn(["Premium Service Bus", "No check", "Created"], json.loads(summary)["rows"])
         self.assertFalse(ci.Workflow("uksouth").marker.exists())
 
     def test_fallback_rechecks_ownership_and_deletes_only_this_run(self):
